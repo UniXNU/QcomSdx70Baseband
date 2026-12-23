@@ -340,6 +340,7 @@ int qrtr_send_resume_tx(struct qrtr_state *q, uint32_t peer_node, uint32_t peer_
 
 int qrtr_flush_hello_reply(struct qrtr_state *q)
 {
+    if (!q || !q->hello_reply_owed) return 0;
     const int result = qrtr_send(q, q->hello_reply_node, q->hello_reply_port, QRTR_TYPE_HELLO, q->hello_reply_body,
                                  QRTR_CTRL_LEN);
     if (result == 0) {
