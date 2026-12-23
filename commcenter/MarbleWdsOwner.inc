@@ -12,7 +12,8 @@ void marble_wan_publication(unsigned);
 constexpr unsigned CBP_MTU=QCOM_BASEBAND_PDP_MTU;
 constexpr unsigned kWdsStopLeadMs=10000,kWdsSetupLeadMs=80000;
 static bool bb_cellular_has_time(uint32_t now,unsigned need) {
-    return bb_native_control.deadline_ms>uint64_t(now)+need;
+    (void)now;
+    return xigua_baseband_control_context_has_margin(bb_native_control,bb_now_ms64(),need)!=0;
 }
 static bool marbleTransport(unsigned now) {
     return xigua_baseband_control_context_ready(bb_native_control,now) &&
@@ -76,7 +77,7 @@ static bool marbleCanStart() {
         if (!a[7]) return false;
     }
     auto *lte=native_xigua_lte;
-    if (lte[0]) {
+    if (lte[0] && !native_xigua_nas2[0]) {
         const auto *r=native_radio_status[2];
         lte[4]=r[1];lte[5]=r[7];lte[6]=native_xigua_nas[7];
         lte[7]=lte[1] && native_xigua_pref[6] && r[1]>lte[2] && r[7]==8 &&

@@ -1,21 +1,38 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Bridge to breezeczz/unixnu-xigua, cba129f. See xigua/UPSTREAM.json.
 // Included after bb_queue_tx and bb_push, with all state serialized by bb_lock.
+#include "XiguaBasebandBootState.h"
 static IOService *bb_pci_control, *bb_baseband_service;
+static XiguaBootstageSync bb_bootstage_sync;
 static unsigned bb_pci_bootstage;
 static XiguaBasebandControlContext bb_native_control;
 extern "C" {
 volatile uint32_t native_xigua_control[20];
 }
-// The stock ABP control service publishes a 32-bit bootstage. Both iOS
+static int bb_xigua_apply_bootstage(void *service, unsigned stage)
+{
+  return service && static_cast<IOService *>(service)->setProperty("bootstage", uint64_t(stage), 32) ? 1 : 0;
+}
+static bool bb_xigua_register_control(unsigned slot, IOService *service)
+{
+  if (!service || slot >= XIGUA_CTRL_COUNT) return false;
+  IOLockLock(bb_lock);
+  if (slot == XIGUA_CTRL_PCI) bb_pci_control = service;
+  const bool ok = xigua_bootstage_sync_register(&bb_bootstage_sync, slot, service, bb_xigua_apply_bootstage) != 0u;
+  IOLockUnlock(bb_lock);
+  return ok;
+}
+// The stock ABP/ACIPC control services publish a 32-bit bootstage. Both iOS
 // readers consider values below two down; the stock driver uses three for
-// its completed transition. Only a verified DMS peer controls this property.
+// its completed transition. Keep all 3 control services (AppleBasebandPCIControl,
+// AppleConvergedIPCBBControl, IOAppleConvergedIPCControl) synchronized together.
 static void bb_xigua_publish_bootstage(unsigned stage)
 {
-  if (!bb_pci_control || stage == bb_pci_bootstage) return;
-  if (bb_pci_control->setProperty("bootstage", stage, 32)) {
+  if (stage == bb_pci_bootstage) return;
+  const unsigned updated = xigua_bootstage_sync_publish(&bb_bootstage_sync, stage, bb_xigua_apply_bootstage);
+  if (updated && bb_bootstage_sync.published == stage) {
     bb_pci_bootstage = stage;
-    printf("XIGUA ABP bootstage: stage=%u time_ms=%u\n", stage, bb_now_ms());
+    printf("XIGUA ABP bootstage: stage=%u services=%u time_ms=%u\n", stage, updated, bb_now_ms());
   }
 }
 

@@ -233,7 +233,8 @@ void bb_native_power_poll()
     uint8_t request[11]; unsigned bytes = 0;
     if (s.phase == PowerSet) {
         if (!s.desired_on || !bb_control.powered || now-s.prior_ms >= 1000 ||
-            bb_native_control.deadline_ms <= uint64_t(now)+8000 || now+6000 >= s.operation_deadline ||
+            !xigua_baseband_control_context_has_margin(bb_native_control, bb_now_ms64(), 8000) ||
+            now+6000 >= s.operation_deadline ||
             bb_native_power_ledger.sets >= 3) { s.phase = PowerPrior; s.due = now+1000; return; }
         s.transaction = ++bb_native_power_serial;
         bytes = unsigned(xigua_baseband_low_power_request(s.transaction,request,sizeof request));

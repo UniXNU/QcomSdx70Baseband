@@ -1185,11 +1185,8 @@ class AppleBasebandPCIControl : public IOService {
 public:
   bool start(IOService *provider) override
   {
-    if (!IOService::start(provider) || !setProperty("bootstage", uint64_t{0}, 32)) return false;
-    IOLockLock(bb_lock);
-    bb_pci_control = this;
-    IOLockUnlock(bb_lock);
-    return true;
+    if (!IOService::start(provider)) return false;
+    return bb_xigua_register_control(XIGUA_CTRL_PCI, this);
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
@@ -1201,15 +1198,14 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleBasebandPCIControl, IOService)
 
-// iOS 18 (Mav20..Mav23) ACIPC equivalents of AppleBasebandPCIControl / AppleBasebandPCIInterface.
+// iOS 18/27 (Mav20..Mav23) ACIPC equivalents of AppleBasebandPCIControl / AppleBasebandPCIInterface.
 class AppleConvergedIPCBBControl : public IOService {
   OSDeclareDefaultStructors(AppleConvergedIPCBBControl)
 public:
-  bool init(OSDictionary *dict = nullptr) override
+  bool start(IOService *provider) override
   {
-    if (!IOService::init(dict)) return false;
-    setProperty("bootstage", (unsigned long long)2, 32);
-    return true;
+    if (!IOService::start(provider)) return false;
+    return bb_xigua_register_control(XIGUA_CTRL_ACIPC_BB, this);
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
@@ -1228,8 +1224,12 @@ public:
   {
     if (!IOService::init(dict)) return false;
     setProperty("ACIPCControlVariant", "cellular");
-    setProperty("bootstage", (unsigned long long)2, 32);
     return true;
+  }
+  bool start(IOService *provider) override
+  {
+    if (!IOService::start(provider)) return false;
+    return bb_xigua_register_control(XIGUA_CTRL_ACIPC, this);
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {

@@ -93,6 +93,11 @@ void qrtr_init(struct qrtr_state *q, uint32_t local_node, qrtr_send_fn send, qrt
     q->context = context;
 }
 
+void qrtr_set_del_server_handler(struct qrtr_state *q, qrtr_server_fn del_server)
+{
+    q->del_server_fn = del_server;
+}
+
 void qrtr_set_data_handler(struct qrtr_state *q, qrtr_data_fn data)
 {
     q->data_fn = data;
@@ -537,7 +542,12 @@ void qrtr_receive(struct qrtr_state *q, const void *data, uint32_t length)
             q->malformed++;
             return;
         }
-        server_remove(q, rd32(body + 4), rd32(body + 8));
+        const uint32_t service = rd32(body + 4);
+        const uint32_t instance = rd32(body + 8);
+        const uint32_t node = rd32(body + 12);
+        const uint32_t port = rd32(body + 16);
+        server_remove(q, service, instance);
+        if (q->del_server_fn) q->del_server_fn(q->context, service, instance, node, port);
         return;
     }
     if (type == QRTR_TYPE_RESUME_TX) {

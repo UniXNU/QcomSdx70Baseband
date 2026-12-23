@@ -83,7 +83,7 @@ enum {
    the modem was seen to use, and a slot whose credit is all back is reused rather than the packet refused. */
 #define QRTR_MAX_FLOWS 48u
 
-#define QRTR_MAX_SERVERS 64u
+#define QRTR_MAX_SERVERS 128u
 /* The largest packet the layer assembles: the header plus a QMI SDU. */
 #define QRTR_MAX_PACKET 17408u
 
@@ -135,6 +135,7 @@ struct qrtr_state {
     /* The link hooks. */
     qrtr_send_fn send;
     qrtr_server_fn server_fn;
+    qrtr_server_fn del_server_fn;
     qrtr_data_fn data_fn;
     qrtr_lookup_fn lookup_fn;
     void *context;
@@ -181,6 +182,8 @@ struct qrtr_state {
 /* Resets the protocol state and sends HELLO. */
 void qrtr_init(struct qrtr_state *q, uint32_t local_node, qrtr_send_fn send, qrtr_server_fn server,
                void *context);
+/* Sets the handler for DEL_SERVER notifications. */
+void qrtr_set_del_server_handler(struct qrtr_state *q, qrtr_server_fn del_server);
 /* Sets the handler for DATA packets. */
 void qrtr_set_data_handler(struct qrtr_state *q, qrtr_data_fn data);
 /* Sets the handler for the peer's lookup: it announces the services of ours that match. */
