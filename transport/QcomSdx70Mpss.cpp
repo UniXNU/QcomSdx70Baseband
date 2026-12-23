@@ -243,6 +243,7 @@ struct TxEntry {
     uint8_t data[QCOM_SDX70_IPCRTR_INTENT_SIZE];
 };
 static TxEntry *gTxQueue;
+static TxEntry gTxScratch; /* Avoid ~17.4 KiB stack frame when flushTxQueue inlines into mpssWorkerMain. */
 static uint32_t gTxHead, gTxCount;
 
 /* Status telemetry arrays expected by shared WAN / IMS / SIM / Reinsert logic */
@@ -656,11 +657,11 @@ static void flushTxQueue()
     while (gTxQueue && gTxLock) {
         IOLockLock(gTxLock);
         if (!gTxCount) { IOLockUnlock(gTxLock); break; }
-        TxEntry e = gTxQueue[gTxHead];
+        gTxScratch = gTxQueue[gTxHead];
         IOLockUnlock(gTxLock);
-        int rc = (e.type == QCOM_QRTR_DATA)
-            ? qrtr_send_data(&gQrtr, e.local, e.node, e.port, e.data, e.len)
-            : qrtr_send_from(&gQrtr, e.local, e.node, e.port, e.type, e.data, e.len);
+        int rc = (gTxScratch.type == QCOM_QRTR_DATA)
+            ? qrtr_send_data(&gQrtr, gTxScratch.local, gTxScratch.node, gTxScratch.port, gTxScratch.data, gTxScratch.len)
+            : qrtr_send_from(&gQrtr, gTxScratch.local, gTxScratch.node, gTxScratch.port, gTxScratch.type, gTxScratch.data, gTxScratch.len);
         if (rc != 0) break;
         IOLockLock(gTxLock);
         gTxHead = (gTxHead + 1u) % QCOM_SDX70_TX_QUEUE_SLOTS;
