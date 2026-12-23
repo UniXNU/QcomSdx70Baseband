@@ -49,20 +49,42 @@ extern "C" {
 #define QCOM_IPA_V55_EP_MODEM_AP_RX     21u
 #define QCOM_IPA_V55_EP_WAN_RX          23u
 
-/* IPA register offsets relative to QCOM_IPA_V55_REG_BASE */
-#define QCOM_IPA_REG_FLAVOR_0           0x0000u
-#define QCOM_IPA_REG_SHARED_MEM_SIZE    0x0040u
-#define QCOM_IPA_REG_QSB_MAX_WRITES     0x0074u
-#define QCOM_IPA_REG_QSB_MAX_READS      0x0078u
-#define QCOM_IPA_REG_FILT_ROUT_HASH_EN  0x0048u
-#define QCOM_IPA_REG_PROC_CTX_BASE      0x0478u
-#define QCOM_IPA_REG_QTIME_TIMESTAMP    0x04acu
-#define QCOM_IPA_REG_QTIME_DIVIDER      0x04b0u
-#define QCOM_IPA_REG_QTIME_GRANULARITY  0x04b4u
-#define QCOM_IPA_REG_SRC_RSRC_BASE      0x0500u
-#define QCOM_IPA_REG_DST_RSRC_BASE      0x0600u
-#define QCOM_IPA_REG_ENDP_BASE          0x1000u
-#define QCOM_IPA_REG_ENDP_STRIDE        0x0080u
+/* IPA register offsets relative to QCOM_IPA_V55_REG_BASE
+ * Verified against torvalds/linux/drivers/net/ipa/reg/ipa_reg-v5.5.c and
+ * SM8550 dataipa ipahal_reg.c (IPA_HW_v5_5). */
+#define QCOM_IPA_REG_FLAVOR_0             0x0000u
+#define QCOM_IPA_REG_COMP_CFG             0x0048u
+#define QCOM_IPA_REG_CLKON_CFG            0x0050u
+#define QCOM_IPA_REG_ROUTE                0x0054u
+#define QCOM_IPA_REG_SHARED_MEM_SIZE      0x005cu
+#define QCOM_IPA_REG_QSB_MAX_WRITES       0x0070u
+#define QCOM_IPA_REG_QSB_MAX_READS        0x0074u
+#define QCOM_IPA_REG_FILT_ROUT_CACHE_FLUSH 0x0404u
+#define QCOM_IPA_CACHE_FLUSH_ROUTER       (1u << 0)
+#define QCOM_IPA_CACHE_FLUSH_FILTER       (1u << 4)
+#define QCOM_IPA_REG_PROC_CTX_BASE        0x0478u
+#define QCOM_IPA_REG_QTIME_TIMESTAMP      0x04acu
+#define QCOM_IPA_REG_QTIME_DIVIDER        0x04b0u
+#define QCOM_IPA_REG_QTIME_GRANULARITY    0x04b4u
+#define QCOM_IPA_REG_SRC_RSRC_BASE        0x0500u
+#define QCOM_IPA_REG_DST_RSRC_BASE        0x0600u
+#define QCOM_IPA_REG_ENDP_BASE            0x1000u
+#define QCOM_IPA_REG_ENDP_STRIDE          0x0080u
+
+/* SM8550 apps_smmu (0x15000000) context bank fault GIC INTID (32 + SPI).
+ * Verified against torvalds/linux/arch/arm64/boot/dts/qcom/sm8550.dtsi:
+ *   banks  0..21 -> SPI  97 + bank
+ *   banks 22..33 -> SPI 181 + (bank - 22)
+ *   banks 34..64 -> SPI 315 + (bank - 34)
+ *   banks 65..79 -> SPI 395 + (bank - 65) */
+static inline uint32_t qcom_ipa_v55_smmu_cb_intid(unsigned bank)
+{
+    if (bank < 22u) return 32u + 97u + bank;
+    if (bank < 34u) return 32u + 181u + (bank - 22u);
+    if (bank < 65u) return 32u + 315u + (bank - 34u);
+    if (bank < 80u) return 32u + 395u + (bank - 65u);
+    return 0u;
+}
 
 /* Resource groups: 6 source groups (UL, DL, U2, U3, URLLC, U_RX_QC),
  * 7 destination groups (UL, DL, U2, U3, U4, UC, DRB_IP). */
@@ -170,15 +192,24 @@ static inline int qcom_ipa_v55_sram_guards(volatile uint32_t *ram, size_t bytes,
     return 0;
 }
 
-/* GSI 3.0 EE0 (AP) register offsets relative to QCOM_IPA_V55_GSI_BASE (0x03e04000) */
+/* GSI 3.0 EE0 (AP) register offsets relative to QCOM_IPA_V55_GSI_BASE (0x03e04000).
+ * Verified against torvalds/linux/drivers/net/ipa/reg/gsi_reg-v5.0.c (used for IPA v5.5). */
 enum {
-    QcomGsiStatus   = 0x25000,
-    QcomGsiChCmd    = 0x25008,
-    QcomGsiEvCmd    = 0x25010,
-    QcomGsiParam2   = 0x25040,
-    QcomGsiParam4   = 0x25050,
-    QcomGsiChClear  = 0x25098,
-    QcomGsiEvClear  = 0x250a4
+    QcomGsiStatus     = 0x25000,
+    QcomGsiChCmd      = 0x25008,
+    QcomGsiEvCmd      = 0x25010,
+    QcomGsiParam2     = 0x25040,
+    QcomGsiParam4     = 0x25050,
+    QcomGsiTypeIrq    = 0x25080,
+    QcomGsiTypeIrqMsk = 0x25088,
+    QcomGsiChIrq      = 0x25090,
+    QcomGsiChIrqMsk   = 0x25094,
+    QcomGsiChClear    = 0x25098,
+    QcomGsiEvIrq      = 0x2509c,
+    QcomGsiEvIrqMsk   = 0x250a0,
+    QcomGsiEvClear    = 0x250a4,
+    QcomGsiGlobIrq    = 0x25200,
+    QcomGsiErrorLog   = 0x25240
 };
 
 struct QcomGsiRing {

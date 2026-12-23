@@ -2,8 +2,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// dataipa IPA_5_1 non-APQ. The mapped AP arena begins at 0x20000000.
-// 0x8000..0x8fff for commands, 0x9000 for zeroes, 0xa000 for table images.
+// SM8550 IPA v5.5 non-APQ (verified against torvalds/linux ipa_data-v5.5.c and
+// SM8550 dataipa ipa_utils.c [IPA_5_5] support_flt=true pipes & ipa_5_5_mem_part).
+// The mapped AP arena begins at 0x20000000:
+//   0x8000..0x8fff for commands, 0x9000 for zeroes, 0xa000 for table images.
 struct MarbleIpaImmediate { uint32_t opcode; uint64_t data[3]; };
 static inline int marble_ipa_tables(uint64_t *arena, size_t bytes, struct MarbleIpaImmediate *cmd)
 {

@@ -41,16 +41,22 @@ static const struct MwRegister mwProducer[] = {
 static const struct MwRegister mwConsumer[] = {
     {8,0},{16,0x2800c4},{20,0xb},{24,0xff000000},{36,0},{44,0},{56,0},{64,0}
 };
-/* AP WAN consumer uses generator 1 (1 ms) with 31 ms head-of-line timeout. */
-#define MwTimestamp   (14u | (1u << 7) | (14u << 8) | (24u << 16))
+/* AP WAN consumer uses generator 1 (1 ms) with 31 ms head-of-line timeout.
+ * IPA v5.5 QTIME_TIMESTAMP_CFG (0x4ac): bits 7:0 are reserved RO=0 (DPL fields
+ * removed in v5.5 per torvalds/linux ipa_main.c:371 & ipa_reg-v5.5.c:171);
+ * TAG_TIMESTAMP_LSB=14 (bits 12:8), NAT_TIMESTAMP_LSB=24 (bits 20:16).
+ * XO clock divider defaults to 192 - 1 = 191 (19.2 MHz / 192 = 100 kHz). */
+#define MwTimestamp   ((14u << 8) | (24u << 16))
 #define MwGranularity (3u | (4u << 3) | (5u << 6) | (5u << 9))
+#define MwXoDivisor   191u
 static const struct MwRegister mwHolb[] = {
     {0x2c, 0}, {0x30, (1u << 8) | 31u}, {0x2c, 1}, {0x2c, 1}
 };
 
 static inline uint32_t mwDivider(uint32_t prior, int enable)
 {
-    return (prior & 0x1ffu) | (enable ? (1u << 31) : 0u);
+    const uint32_t div = (prior & 0x1ffu) ? (prior & 0x1ffu) : MwXoDivisor;
+    return div | (enable ? (1u << 31) : 0u);
 }
 
 static inline unsigned mwOffset(int tx, uint64_t ordinal)
