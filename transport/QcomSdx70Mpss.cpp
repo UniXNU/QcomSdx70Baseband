@@ -14,7 +14,7 @@
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <libkern/c++/OSMetaClass.h>
-#include <libkern/kmod/kmod.h>
+#include <mach/kmod.h>
 #include <sys/errno.h>
 #include <stddef.h>
 #include <stdint.h>
