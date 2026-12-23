@@ -1,8 +1,41 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "QcomTftp.h"
-#include <stdio.h>
-#include <stdlib.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
+
+static uint32_t tftp_parse_u32(const char *s)
+{
+    uint32_t v = 0u;
+    if (!s) return 0u;
+    while (*s >= '0' && *s <= '9') {
+        const uint32_t d = (uint32_t)(*s - '0');
+        if (v > (0xffffffffu - d) / 10u) return 0xffffffffu;
+        v = v * 10u + d;
+        s++;
+    }
+    return v;
+}
+
+static uint32_t tftp_append_opt_u32(uint8_t *buf, uint32_t off, uint32_t cap,
+                                    const char *key, uint32_t val)
+{
+    const size_t klen = strlen(key);
+    char digits[12];
+    uint32_t dlen = 0u;
+    uint32_t tmp = val;
+    do {
+        digits[dlen++] = (char)('0' + (tmp % 10u));
+        tmp /= 10u;
+    } while (tmp != 0u);
+    if (off + (uint32_t)klen + 1u + dlen + 1u > cap) return 0u;
+    memcpy(buf + off, key, klen);
+    off += (uint32_t)klen;
+    buf[off++] = 0u;
+    while (dlen > 0u) buf[off++] = (uint8_t)digits[--dlen];
+    buf[off++] = 0u;
+    return off;
+}
 
 void qcom_tftp_init(struct qcom_tftp_state *st, const struct qcom_sdx70_tftp_ops *ops,
                     qcom_tftp_send_fn send, void *send_ctx)
@@ -123,7 +156,7 @@ void qcom_tftp_receive(struct qcom_tftp_state *st, uint32_t dst_port,
             if (pos >= length) break;
             pos++;
             if (strcmp(opt, "blksize") == 0) {
-                unsigned v = (unsigned)strtoul(val, NULL, 10);
+                unsigned v = (unsigned)tftp_parse_u32(val);
                 if (v >= 8u) {
                     blksize = v > QCOM_TFTP_MAX_BLKSIZE ? QCOM_TFTP_MAX_BLKSIZE : v;
                     has_opts = 1;
@@ -161,11 +194,10 @@ void qcom_tftp_receive(struct qcom_tftp_state *st, uint32_t dst_port,
             x->is_write = 1u;
             if (has_opts) {
                 uint8_t oack[64];
-                int n = snprintf((char *)(oack + 2), sizeof(oack) - 2u, "blksize%c%u", '\0', blksize);
-                if (n > 0 && (size_t)n + 3u <= sizeof(oack)) {
-                    oack[0] = 0; oack[1] = (uint8_t)QCOM_TFTP_OACK;
-                    oack[2 + n] = 0;
-                    if (st->send) st->send(st->send_ctx, x->local_port, src_node, src_port, oack, (uint32_t)(3 + n));
+                oack[0] = 0; oack[1] = (uint8_t)QCOM_TFTP_OACK;
+                uint32_t off = tftp_append_opt_u32(oack, 2u, (uint32_t)sizeof(oack), "blksize", blksize);
+                if (off > 2u) {
+                    if (st->send) st->send(st->send_ctx, x->local_port, src_node, src_port, oack, off);
                 }
             } else {
                 tftp_send_ack(st, x->local_port, src_node, src_port, 0u);
@@ -185,11 +217,11 @@ void qcom_tftp_receive(struct qcom_tftp_state *st, uint32_t dst_port,
             uint8_t oack[96];
             uint32_t off = 2u;
             oack[0] = 0; oack[1] = (uint8_t)QCOM_TFTP_OACK;
-            int n = snprintf((char *)(oack + off), sizeof(oack) - off, "blksize%c%u", '\0', blksize);
-            if (n > 0) off += (uint32_t)n + 1u;
-            if (want_tsize && off + 24u < sizeof(oack)) {
-                n = snprintf((char *)(oack + off), sizeof(oack) - off, "tsize%c%u", '\0', fsize);
-                if (n > 0) off += (uint32_t)n + 1u;
+            uint32_t next = tftp_append_opt_u32(oack, off, (uint32_t)sizeof(oack), "blksize", blksize);
+            if (next > off) off = next;
+            if (want_tsize) {
+                next = tftp_append_opt_u32(oack, off, (uint32_t)sizeof(oack), "tsize", fsize);
+                if (next > off) off = next;
             }
             x->sent_oack = 1u;
             if (st->send) st->send(st->send_ctx, x->local_port, src_node, src_port, oack, off);
