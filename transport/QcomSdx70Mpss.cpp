@@ -59,6 +59,7 @@
 #include "../commcenter/XiguaModemUimPolicy.h"
 #include "../commcenter/MarbleSimSlots.h"
 #include "../commcenter/MarbleRadioStatus.h"
+#include "../commcenter/MarbleCellularService.h"
 #include "../ims/XiguaImsDcmActivation.h"
 
 #ifndef QCOM_QRTR_DATA
@@ -74,9 +75,36 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info __attribute__((weak));
 void coachz_baseband_static_init(void);
 void xigua_baseband_control_context(uint64_t epoch, unsigned admitted, uint64_t deadline_ms);
-void xigua_commcenter_set_sim_source(unsigned source) __attribute__((weak));
+void xigua_commcenter_set_sim_source(unsigned source);
 void marble_carrier_slot(uint64_t epoch, unsigned sub, unsigned route,
                          uint64_t cookie, const uint8_t *ef, bool inserted) __attribute__((weak));
+
+/* Shared C-linkage telemetry and runtime state arrays exported for coachz_baseband.cpp */
+volatile uint32_t native_xigua_abp[24];
+volatile int32_t native_xigua_auto[8];
+volatile uint32_t native_xigua_data[24];
+volatile uint32_t native_xigua_dds[24];
+volatile int32_t native_xigua_ims[36] = { 1 };
+volatile int32_t native_xigua_link[32];
+volatile int32_t native_xigua_lte[8];
+volatile int32_t native_xigua_nas[16];
+volatile int32_t native_xigua_nas2[16] = { 1 };
+volatile int32_t native_xigua_nas_routes[2][12];
+volatile int32_t native_xigua_packets[20];
+volatile int32_t native_xigua_pref[8];
+volatile int32_t native_xigua_recheck[20];
+volatile int32_t native_xigua_reinsert[20];
+volatile int32_t native_xigua_service[28];
+volatile uint32_t native_xigua_timers[16] = { 1 };
+volatile int32_t native_xigua_uim[12];
+volatile int32_t native_xigua_voice[40];
+volatile int32_t native_xigua_voice2[40];
+volatile uint32_t native_xigua_voice_events[12];
+volatile uint32_t native_xigua_voice_events2[12];
+volatile uint32_t native_xigua_wan[32];
+volatile int32_t native_xigua_wds[32] = { 1, 1 };
+volatile int32_t native_radio_status[4][8];
+volatile uint64_t marble_system_sleep[24];
 }
 
 namespace {
@@ -226,22 +254,16 @@ static volatile int32_t native_ipa_publish[12];
 static volatile int32_t native_ipa_domain[12];
 static volatile int32_t native_ipa_init[20];
 static volatile int32_t native_ipa_host[12];
-static volatile int32_t native_xigua_wan[32];
-static volatile int32_t native_xigua_timers[16] = { 1 };
-static volatile int32_t native_xigua_ims[36] = { 1 };
 static volatile int32_t native_xigua_dcm[8] = { 1 };
-static volatile int32_t native_xigua_uim[12];
 static volatile int32_t native_xigua_sim_slots[48] = { 1 };
-static volatile int32_t native_xigua_reinsert[20];
-static volatile int32_t native_xigua_nas2[16] = { 1 };
-static volatile int32_t native_xigua_nas_routes[2][4];
-static volatile int32_t native_xigua_wds[8] = { 1, 1 };
-static volatile uint32_t native_xigua_data[24];
 static volatile int32_t native_xigua_ingress[12];
 static volatile int32_t native_xigua_ims_excluded;
-static volatile int32_t native_radio_status[4][8];
 
-static void (*gDataReceiver)(uint32_t mux, const uint8_t *ip, uint32_t len, unsigned family);
+static void (*gDataReceiver)(uint32_t mux, const uint8_t *ip, uint32_t len, uint32_t ip_version);
+static MarbleCellConfig gCellConfig;
+static volatile uint32_t gSimSource;
+static volatile uint64_t gVoiceDemand;
+static volatile bool gVoiceOccupied;
 
 static void wake(uint32_t bits)
 {
@@ -457,7 +479,7 @@ static void ensureBasebandConfigured()
         if (OSMetaClass::postModLoad(handle) != KERN_SUCCESS) return;
         gBasebandClassesInited = true;
     }
-    if (xigua_commcenter_set_sim_source) xigua_commcenter_set_sim_source(0); /* 1:1 DSDS slot mapping */
+    xigua_commcenter_set_sim_source(0); /* 1:1 DSDS slot mapping */
     coachz_baseband_configure(basebandQrtrSend, basebandQrtrDelClient);
     gBasebandConfigured = true;
 }
@@ -713,6 +735,42 @@ static void mpssWorkerMain(void *, wait_result_t)
 }
 
 } // namespace
+
+extern "C" void coachz_modem_data_receiver(void (*receiver)(uint32_t, const uint8_t *, uint32_t, uint32_t))
+{
+    gDataReceiver = receiver;
+}
+
+extern "C" void fuxi_modem_ipcc_id(uint32_t id)
+{
+    if ((id >> 16) == kIpccClientMpss) {
+        wake((id & 0xffffu) == kIpccSigSmp2p ? 2u : 1u);
+    }
+}
+
+extern "C" void marble_cell_config_set(const MarbleCellConfig *value)
+{
+    const uint32_t next = gCellConfig.generation + 1u;
+    gCellConfig = value ? *value : MarbleCellConfig{};
+    gCellConfig.generation = next;
+    native_xigua_service[1] = (int32_t)gCellConfig.active;
+    native_xigua_service[2] = (int32_t)next;
+}
+
+extern "C" void marble_voice_demand(uint64_t demand)
+{
+    __atomic_store_n(&gVoiceDemand, demand, __ATOMIC_RELEASE);
+}
+
+extern "C" void marble_voice_occupied(bool occupied)
+{
+    __atomic_store_n(&gVoiceOccupied, occupied, __ATOMIC_RELEASE);
+}
+
+extern "C" void xigua_commcenter_set_sim_source(unsigned source)
+{
+    __atomic_store_n(&gSimSource, source, __ATOMIC_RELEASE);
+}
 
 extern "C" void qcom_sdx70_set_gnss_callbacks(const struct qcom_sdx70_gnss_callbacks *cb)
 {
