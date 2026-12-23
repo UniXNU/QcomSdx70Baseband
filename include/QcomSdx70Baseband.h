@@ -68,10 +68,14 @@ struct qcom_sdx70_tftp_ops {
 };
 
 /* Board-provided firmware image reader for PAS 0x26 (modem_dtb.mdt),
- * PAS 4 (modem.mdt), and PAS 0x0f (ipa_fws.mdt) + split .bXX segments. */
+ * PAS 4 (modem.mdt), and PAS 0x0f (ipa_fws.mdt) + split .bXX segments.
+ * stat_file / read_range are optional streaming hooks (used for large modem
+ * segments such as modem.b23/b24 without multi-tens-of-MB heap allocations). */
 struct qcom_sdx70_fw_ops {
     void *context;
     int (*read_file)(void *ctx, const char *name, void *dst, size_t max_bytes, size_t *out_bytes);
+    int (*stat_file)(void *ctx, const char *name, uint64_t *size_out);
+    int (*read_range)(void *ctx, const char *name, uint64_t offset, void *dst, size_t length);
 };
 
 /* Serialization callbacks around APPS SMMU (0x15000000) shared with GPU/Audio/Camera. */
@@ -114,6 +118,12 @@ struct qcom_sdx70_config {
 
 /* Late OSMetaClass registration hook for iOS 27 (stripped __DATA,__mod_init_func). */
 void qcom_sdx70_baseband_static_init(void);
+
+/* MPSS cold-boot telemetry: [0] stage, [1] err, [2] dsm_x0, [3] rmtfs_x0,
+ * [4] dtb_init_x0, [5] dtb_auth_x0, [6] modem_init_x0, [7] modem_auth_x0,
+ * [8] ipa_auth_x0, [9] qmp_state, [10] smp2p_ready, [11] glink_up,
+ * [12] qrtr_servers, [13] ipa_init, [14] gsi_status, [15] bb_published. */
+extern volatile int32_t native_sdx70_boot_stats[16];
 
 /* Register/update voice & GNSS callbacks before or after qcom_sdx70_start(). */
 void qcom_sdx70_set_voice_callbacks(const struct qcom_sdx70_voice_callbacks *cb);
