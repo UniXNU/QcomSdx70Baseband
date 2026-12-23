@@ -153,6 +153,11 @@ int main(void)
              preboot_root, hex_upper);
     assert(stat(check_path, &st) == 0 && st.st_size == (off_t)sizeof(ticket_bytes));
 
+    /* Verify atomic staging directory was renamed and left no .Mav25.staging behind */
+    snprintf(check_path, sizeof(check_path), "%s/%s/usr/local/standalone/firmware/Baseband/.Mav25.staging",
+             preboot_root, hex_upper);
+    assert(stat(check_path, &st) != 0);
+
     /* Boot #2: idempotent fast-path skips all already-present files */
     assert(qcom_bbfw_stage_preboot(manifest_path, ticket_path, update_dir, preboot_root, &res) == 0);
     assert(res.total_entries == 2u);
@@ -160,6 +165,37 @@ int main(void)
     assert(res.already_present == 2u);
     assert(res.failed == 0u);
     assert(res.apticket_staged == 1);
+
+    /* Unsigned IM4M DER synthesis: verify exact ASN.1 DER structure, MSB padding, and override path */
+    uint8_t im4m_a[512], im4m_b[512];
+    size_t im4m_a_len = 0, im4m_b_len = 0;
+    assert(qcom_bbfw_build_im4m(0x08u, 0x8150u, 0x0000000000000001ULL, im4m_a, sizeof(im4m_a), &im4m_a_len) == 0);
+    assert(im4m_a_len > 100u && im4m_a_len < 256u);
+    assert(im4m_a[0] == 0x30u); /* SEQUENCE */
+    /* Confirm IA5 "IM4M" + INTEGER 0 header right after SEQUENCE length */
+    const size_t hdr_off = (im4m_a[1] < 0x80u) ? 2u : (2u + (im4m_a[1] & 0x7fu));
+    assert(memcmp(im4m_a + hdr_off, "\x16\x04IM4M\x02\x01\x00", 9u) == 0);
+    /* Confirm CHIP=0x8150 has positive DER leading 0x00 byte: 0x02 0x03 0x00 0x81 0x50 */
+    int found_chip = 0;
+    for (size_t i = 0; i + 5u <= im4m_a_len; ++i) {
+        if (im4m_a[i] == 0x02u && im4m_a[i + 1u] == 0x03u &&
+            im4m_a[i + 2u] == 0x00u && im4m_a[i + 3u] == 0x81u && im4m_a[i + 4u] == 0x50u) {
+            found_chip = 1;
+            break;
+        }
+    }
+    assert(found_chip == 1);
+
+    /* Live ECID high-bit test + manifest_hex_override + im4m_bytes staging */
+    assert(qcom_bbfw_build_im4m(0x08u, 0x8150u, 0x8000000000000001ULL, im4m_b, sizeof(im4m_b), &im4m_b_len) == 0);
+    assert(im4m_b_len >= im4m_a_len + 8u && im4m_b_len <= im4m_a_len + 12u); /* +8 value bytes + enclosing DER length bytes */
+    assert(qcom_bbfw_stage_preboot_ex(hex_upper, "/nonexistent/manifest.hex",
+                                      im4m_b, im4m_b_len, NULL,
+                                      update_dir, preboot_root, &res) == 0);
+    assert(res.already_present == 2u && res.extracted == 0u && res.apticket_staged == 1);
+    snprintf(check_path, sizeof(check_path), "%s/%s/System/Library/Caches/apticket.der",
+             preboot_root, hex_upper);
+    assert(stat(check_path, &st) == 0 && (size_t)st.st_size == im4m_b_len);
 
     /* Corrupted CRC-32 must fail cleanly without leaving partial/corrupt target behind */
     char bad_dir[256];
@@ -172,6 +208,6 @@ int main(void)
     snprintf(check_path, sizeof(check_path), "%s/sequencer_ram.elf", bad_dir);
     assert(stat(check_path, &st) != 0);
 
-    printf("PASS QcomBbfwStage (STORED + DEFLATE + traversal guard + CRC32 + Boot #2 fast-path + apticket)\n");
+    printf("PASS QcomBbfwStage (STORED + DEFLATE + atomic rename + IM4M DER + traversal guard + CRC32 + Boot #2 fast-path)\n");
     return 0;
 }
