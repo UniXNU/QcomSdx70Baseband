@@ -19,10 +19,11 @@ extern "C" {
 #define QCOM_SDX70_VSID_SIM1           0x11c05000u /* VOICEMMODE1 (sub 0 / SIM 1) */
 #define QCOM_SDX70_VSID_SIM2           0x11dc5000u /* VOICEMMODE2 (sub 1 / SIM 2) */
 
-/* Default Mav23 ChipId (override with -DCBS_CHIP_ID=...) */
+/* Default Mav23 ChipId (override with -DCBS_CHIP_ID=0x001F30E1u for Mav25 / V57AP) */
 #ifndef QCOM_SDX70_DEFAULT_CHIP_ID
 #define QCOM_SDX70_DEFAULT_CHIP_ID     0x001FE0E1u
 #endif
+#define QCOM_SDX70_MAV25_CHIP_ID       0x001F30E1u
 
 /* Unified QRTR service & port assignments on SM8550 MPSS worker */
 #define QCOM_SDX70_QRTR_LOCAL_NODE     1u

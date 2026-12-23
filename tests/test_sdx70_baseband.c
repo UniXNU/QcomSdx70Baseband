@@ -88,7 +88,7 @@ static void test_control_context_64bit(void)
 /* ------------------------------------------------------------------ 2. Queue bounds & dual-SIM */
 static void test_queue_and_dual_sim(void)
 {
-    CHECK(CBS_CHIP_ID == 0x001FE0E1u);
+    CHECK(CBS_CHIP_ID == QCOM_SDX70_DEFAULT_CHIP_ID || CBS_CHIP_ID == QCOM_SDX70_MAV25_CHIP_ID);
     CHECK(xbb_tx_admit(0, 0, 100, 0) == XbbTxAccept);
     CHECK(xbb_tx_admit(0, 0, 0, 0) == XbbTxInvalid);
     CHECK(xbb_tx_admit(0, 0, XBB_TX_FRAME_MAX + 1u, 0) == XbbTxInvalid);
@@ -1136,6 +1136,25 @@ static void test_ims_verify_stop_and_dsds_and_voice(void)
 }
 #endif
 
+#include "../commcenter/MarbleSaharaImages.h"
+
+static void test_sahara_chip_and_pk_hash(void)
+{
+    uint8_t reg3[8] = {0}, reg4[48];
+    memset(reg4, 0xaa, sizeof(reg4));
+    cbs_read_register(3u, reg3, sizeof(reg3));
+    cbs_read_register(4u, reg4, sizeof(reg4));
+    CHECK(cbs_get32(reg3 + 4) == CBS_CHIP_ID);
+#if CBS_CHIP_ID == 0x001F30E1u
+    for (unsigned i = 0; i < 48u; ++i) CHECK(reg4[i] == 0u);
+    CHECK(bb_sahara_images[0] == 21u);
+#elif CBS_CHIP_ID == 0x001FE0E1u
+    CHECK(reg4[0] == 0xd4u && reg4[47] == 0x87u);
+    CHECK(bb_sahara_images[0] == 0x26u);
+#endif
+    if (!failures) printf("PASS Sahara ChipId (0x%08x) & PK-Hash\n", (unsigned)CBS_CHIP_ID);
+}
+
 int main(void)
 {
     test_control_context_64bit();
@@ -1149,6 +1168,7 @@ int main(void)
     test_sm8550_transport();
     test_nas_plmn_and_ims_pref();
     test_no_sim_absent_and_cellular_settings();
+    test_sahara_chip_and_pk_hash();
 #ifdef __cplusplus
     test_ims_verify_stop_and_dsds_and_voice();
 #endif

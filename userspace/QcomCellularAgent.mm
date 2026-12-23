@@ -21,6 +21,7 @@
 #include <grp.h>
 #include "../commcenter/MarbleCellularService.h"
 #include "../commcenter/MarbleCellularProbe.h"
+#include "QcomBbfwStage.h"
 
 extern "C" {
 typedef const struct __SCDynamicStore *Store;
@@ -214,6 +215,19 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--subscriptions")) return radioReport(false, true);
     if (argc == 2 && !strcmp(argv[1], "--radio-status")) return radioReport(true);
     if (argc != 1 || geteuid() != 0) return 1;
+    {
+        struct qcom_bbfw_stage_result bbfw = {};
+        const int src = qcom_bbfw_stage_preboot(
+            "/private/var/ngpu/bbfw-manifest.hex",
+            "/private/var/ngpu/bbfw-apticket.der",
+            "/usr/standalone/update",
+            "/private/var/ngpu/preboot",
+            &bbfw);
+        if (src == 0 && (bbfw.extracted > 0u || bbfw.already_present > 0u)) {
+            fprintf(stderr, "[qcom-cellular] preboot bbfw staged: total=%u present=%u extracted=%u ticket=%d\n",
+                    bbfw.total_entries, bbfw.already_present, bbfw.extracted, bbfw.apticket_staged);
+        }
+    }
     MarbleCellReport r = {};
     r.version = MARBLE_NET_VERSION;
     Store s = nullptr;

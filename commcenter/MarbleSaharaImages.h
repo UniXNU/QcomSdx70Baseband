@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// breezeczz/unixnu-xigua cba129f, kernel/modem/wds-bridge/baseband/coachz_baseband.cpp:40.
 #pragma once
 #include <stdint.h>
-static const uint32_t bb_sahara_images[] = { 0x26 }; // Mav24 xbl_cfg.elf
+#if defined(CBS_CHIP_ID) && CBS_CHIP_ID == 0x001F30E1u
+static const uint32_t bb_sahara_images[] = { 21u };   // Mav25 SequencerRam
+#else
+static const uint32_t bb_sahara_images[] = { 0x26u }; // Mav23/Mav24 xbl_cfg.elf
+#endif
