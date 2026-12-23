@@ -9,6 +9,7 @@
 #import <CoreTelephony/CTTelephonyNetworkInfo.h>
 #import <CoreTelephony/CTSubscriberInfo.h>
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
@@ -41,6 +42,104 @@ extern const CFStringRef kSCValNetServicePrimaryRankLast;
 #ifndef QCOM_CELLULAR_AGENT_PATH
 #define QCOM_CELLULAR_AGENT_PATH "/usr/libexec/qcom-cellular"
 #endif
+#ifndef QCOM_BBFW_MANIFEST_PATH
+#define QCOM_BBFW_MANIFEST_PATH "/private/var/ngpu/bbfw/manifest.hex"
+#endif
+#ifndef QCOM_BBFW_APTICKET_PATH
+#define QCOM_BBFW_APTICKET_PATH "/private/var/ngpu/bbfw/apticket.der"
+#endif
+#ifndef QCOM_BBFW_DEFAULT_CHIP_ID
+#define QCOM_BBFW_DEFAULT_CHIP_ID 0x8150u
+#endif
+#ifndef QCOM_BBFW_DEFAULT_BOARD_ID
+#define QCOM_BBFW_DEFAULT_BOARD_ID 0x08u
+#endif
+
+static bool readChosenBbfwIdentity(char manifestHexOut[97], uint32_t &boardIdOut,
+                                   uint32_t &chipIdOut, uint64_t &ecidOut, bool &haveEcidOut) {
+    manifestHexOut[0] = '\0';
+    boardIdOut = QCOM_BBFW_DEFAULT_BOARD_ID;
+    chipIdOut = QCOM_BBFW_DEFAULT_CHIP_ID;
+    ecidOut = 0;
+    haveEcidOut = false;
+
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (!iokit) return false;
+    using EntryFromPathFn = uint32_t (*)(uint32_t, const char *);
+    using CreatePropFn = CFTypeRef (*)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
+    using ReleaseFn = int (*)(uint32_t);
+    auto entryFromPath = reinterpret_cast<EntryFromPathFn>(dlsym(iokit, "IORegistryEntryFromPath"));
+    auto createProp = reinterpret_cast<CreatePropFn>(dlsym(iokit, "IORegistryEntryCreateCFProperty"));
+    auto releaseObj = reinterpret_cast<ReleaseFn>(dlsym(iokit, "IOObjectRelease"));
+    if (!entryFromPath || !createProp || !releaseObj) return false;
+
+    const uint32_t chosen = entryFromPath(0u, "IODeviceTree:/chosen");
+    if (!chosen) return false;
+
+    bool haveManifest = false;
+    if (CFTypeRef val = createProp(chosen, CFSTR("boot-manifest-hash"), kCFAllocatorDefault, 0u)) {
+        if (CFGetTypeID(val) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)val) == 48) {
+            const uint8_t *b = CFDataGetBytePtr((CFDataRef)val);
+            static const char kHex[] = "0123456789ABCDEF";
+            for (unsigned i = 0; i < 48u; ++i) {
+                manifestHexOut[i * 2u] = kHex[(b[i] >> 4) & 0xfu];
+                manifestHexOut[i * 2u + 1u] = kHex[b[i] & 0xfu];
+            }
+            manifestHexOut[96] = '\0';
+            haveManifest = true;
+        }
+        CFRelease(val);
+    }
+    if (CFTypeRef val = createProp(chosen, CFSTR("board-id"), kCFAllocatorDefault, 0u)) {
+        if (CFGetTypeID(val) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)val) >= 4) {
+            uint32_t w = 0;
+            memcpy(&w, CFDataGetBytePtr((CFDataRef)val), 4u);
+            boardIdOut = w;
+        }
+        CFRelease(val);
+    }
+    if (CFTypeRef val = createProp(chosen, CFSTR("chip-id"), kCFAllocatorDefault, 0u)) {
+        if (CFGetTypeID(val) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)val) >= 4) {
+            uint32_t w = 0;
+            memcpy(&w, CFDataGetBytePtr((CFDataRef)val), 4u);
+            if (w) chipIdOut = w;
+        }
+        CFRelease(val);
+    }
+    if (CFTypeRef val = createProp(chosen, CFSTR("unique-chip-id"), kCFAllocatorDefault, 0u)) {
+        if (CFGetTypeID(val) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)val) >= 8) {
+            uint64_t w = 0;
+            memcpy(&w, CFDataGetBytePtr((CFDataRef)val), 8u);
+            if (w) {
+                ecidOut = w;
+                haveEcidOut = true;
+            }
+        }
+        CFRelease(val);
+    }
+    releaseObj(chosen);
+    return haveManifest;
+}
+
+static void restartCommCenterIfRunning() {
+    int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
+    size_t size = 0;
+    if (sysctl(mib, 3u, nullptr, &size, nullptr, 0u) != 0 || size < sizeof(struct kinfo_proc)) return;
+    size += sizeof(struct kinfo_proc) * 16u;
+    auto *procs = static_cast<struct kinfo_proc *>(malloc(size));
+    if (!procs) return;
+    if (sysctl(mib, 3u, procs, &size, nullptr, 0u) == 0) {
+        const size_t count = size / sizeof(struct kinfo_proc);
+        for (size_t i = 0; i < count; ++i) {
+            if (strcmp(procs[i].kp_proc.p_comm, "CommCenter") == 0 && procs[i].kp_proc.p_pid > 1) {
+                fprintf(stderr, "[qcom-cellular] restarting CommCenter[%d] after first-boot bbfw staging\n",
+                        (int)procs[i].kp_proc.p_pid);
+                (void)kill(procs[i].kp_proc.p_pid, SIGTERM);
+            }
+        }
+    }
+    free(procs);
+}
 
 static NSString *const serviceID = @"60130F87-05D3-4D77-B852-E65898B33A18";
 static NSString *const iface = @"pdp_ip0";
@@ -216,16 +315,37 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--radio-status")) return radioReport(true);
     if (argc != 1 || geteuid() != 0) return 1;
     {
+        char chosenHex[97];
+        uint32_t boardId = QCOM_BBFW_DEFAULT_BOARD_ID;
+        uint32_t chipId = QCOM_BBFW_DEFAULT_CHIP_ID;
+        uint64_t ecid = 0;
+        bool haveEcid = false;
+        const bool haveManifest = readChosenBbfwIdentity(chosenHex, boardId, chipId, ecid, haveEcid);
+
+        uint8_t im4mBuf[512];
+        size_t im4mLen = 0;
+        if (haveEcid) {
+            if (qcom_bbfw_build_im4m(boardId, chipId, ecid, im4mBuf, sizeof(im4mBuf), &im4mLen) != 0)
+                im4mLen = 0;
+        }
+
         struct qcom_bbfw_stage_result bbfw = {};
-        const int src = qcom_bbfw_stage_preboot(
-            "/private/var/ngpu/bbfw-manifest.hex",
-            "/private/var/ngpu/bbfw-apticket.der",
+        const int src = qcom_bbfw_stage_preboot_ex(
+            haveManifest ? chosenHex : nullptr,
+            QCOM_BBFW_MANIFEST_PATH,
+            im4mLen ? im4mBuf : nullptr,
+            im4mLen,
+            QCOM_BBFW_APTICKET_PATH,
             "/usr/standalone/update",
             "/private/var/ngpu/preboot",
             &bbfw);
         if (src == 0 && (bbfw.extracted > 0u || bbfw.already_present > 0u)) {
-            fprintf(stderr, "[qcom-cellular] preboot bbfw staged: total=%u present=%u extracted=%u ticket=%d\n",
-                    bbfw.total_entries, bbfw.already_present, bbfw.extracted, bbfw.apticket_staged);
+            fprintf(stderr, "[qcom-cellular] preboot bbfw staged: total=%u present=%u extracted=%u ticket=%d chosen=%d ecid=%#llx\n",
+                    bbfw.total_entries, bbfw.already_present, bbfw.extracted, bbfw.apticket_staged,
+                    haveManifest ? 1 : 0, (unsigned long long)ecid);
+            if (bbfw.extracted > 0u) {
+                restartCommCenterIfRunning();
+            }
         }
     }
     MarbleCellReport r = {};
