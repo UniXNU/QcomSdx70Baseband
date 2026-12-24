@@ -36,6 +36,7 @@
 #include "../commcenter/XiguaBasebandBootState.h"
 #include "../commcenter/XiguaModemUimPolicy.h"
 #include "../commcenter/MarbleRadioStatus.h"
+#include "../commcenter/QcomModemRadio.h"
 #include "../commcenter/MarbleCellularService.h"
 
 #ifdef __cplusplus
@@ -1475,6 +1476,154 @@ static void test_mpss_proxy_votes_and_irq_wait(void)
     if (!failures) printf("PASS MPSS Proxy Votes (Cold/Handover/SSR/Error/Fatal) & Race-Free IRQ Wait\n");
 }
 
+/* ------------------------------------------------------------------ 7b. Real SIM (Slot 1 & Slot 2) online + ABP reset recovery */
+static void test_real_sim_online_and_abp_recovery(void)
+{
+    /* DMS OFFLINE (mode=3), no offline_reason (-1 or 0), no hw_restricted (-1 or 0) */
+    volatile int32_t dms_off[8] = { 1, 1, 0, 3, -1, -1, 0, 0 };
+    volatile int32_t dms_off_zero[8] = { 1, 1, 0, 3, 0, 0, 0, 0 };
+    volatile int32_t dms_lpm[8] = { 1, 1, 0, 1, -1, -1, 0, 0 };
+    volatile int32_t dms_reason[8] = { 1, 1, 0, 3, 1, -1, 0, 0 };
+    volatile int32_t dms_hwr[8] = { 1, 1, 0, 3, -1, 1, 0, 0 };
+    volatile int32_t dms_online[8] = { 1, 1, 0, 0, -1, -1, 0, 0 };
+
+    /* 1. Slot-1 physical SIM (card 0 present, err 0, 1 app, gw_primary=0x0000) */
+    volatile int32_t uim_slot1[8] = { 1, 1, 0, 2, 1, 0, 1, 0 };
+    CHECK(marble_radio_can_online(dms_off, uim_slot1) == 1);
+    CHECK(marble_radio_can_online_uim(dms_off_zero, uim_slot1, 0u) == 1);
+    CHECK(marble_radio_can_online_uim(dms_lpm, uim_slot1, 0u) == 0);
+    CHECK(marble_radio_can_online_uim(dms_reason, uim_slot1, 0u) == 0);
+    CHECK(marble_radio_can_online_uim(dms_hwr, uim_slot1, 0u) == 0);
+    CHECK(marble_radio_can_online_uim(dms_online, uim_slot1, 0u) == 0);
+
+    /* Unprovisioned Slot-1 SIM (gw_primary=0xffff) must NOT force online without secondary_ready */
+    volatile int32_t uim_slot1_unprov[8] = { 1, 1, 0, 2, 1, 0, 1, 0xffff };
+    CHECK(marble_radio_can_online_uim(dms_off, uim_slot1_unprov, 0u) == 0);
+
+    /* 2. Slot-2-only physical SIM (card 0 absent, 0 apps, gw_primary=0xffff, secondary_ready=1) */
+    volatile int32_t uim_slot2_only[8] = { 1, 1, 0, 2, 0, 0, 0, 0xffff };
+    CHECK(marble_radio_can_online(dms_off, uim_slot2_only) == 0);
+    CHECK(marble_radio_can_online_uim(dms_off, uim_slot2_only, 0u) == 0);
+    CHECK(marble_radio_can_online_uim(dms_off, uim_slot2_only, 1u) == 1);
+    CHECK(marble_radio_can_online_uim(dms_off_zero, uim_slot2_only, 1u) == 1);
+    CHECK(marble_radio_can_online_uim(dms_lpm, uim_slot2_only, 1u) == 0);
+    CHECK(marble_radio_can_online_uim(dms_reason, uim_slot2_only, 1u) == 0);
+    CHECK(marble_radio_can_online_uim(dms_hwr, uim_slot2_only, 1u) == 0);
+    CHECK(marble_radio_can_online_uim(dms_online, uim_slot2_only, 1u) == 0);
+    /* Still fails if UIM query itself is stale or errored */
+    volatile int32_t uim_err[8] = { 1, 1, 52, 2, 0, 0, 0, 0xffff };
+    CHECK(marble_radio_can_online_uim(dms_off, uim_err, 1u) == 0);
+
+    /* 3. DMS 0x2e online transition schedule and reply decode */
+    CHECK(marble_online_due(29u, 0u, 0) == 0);
+    CHECK(marble_online_due(30u, 0u, 0) == 1);
+    CHECK(marble_online_due(79u, 1u, 52) == 0);
+    CHECK(marble_online_due(80u, 1u, 52) == 1);
+    CHECK(marble_online_due(150u, 2u, 52) == 1);
+    CHECK(marble_online_due(200u, 1u, 3) == 0);
+    const uint8_t ok_2e[14] = { 2, 1, 0, 0x2e, 0, 7, 0, 2, 4, 0, 0, 0, 0, 0 };
+    const uint8_t busy_2e[14] = { 2, 2, 0, 0x2e, 0, 7, 0, 2, 4, 0, 1, 0, 52, 0 };
+    CHECK(marble_online_result(ok_2e, sizeof(ok_2e), 1u) == 0);
+    CHECK(marble_online_result(busy_2e, sizeof(busy_2e), 2u) == 52);
+    CHECK(marble_online_result(ok_2e, sizeof(ok_2e), 2u) == -2);
+
+    /* 4. Real-SIM BSP 0xb00c dual-slot activation (EF_ICCID/EF_IMSI decode + Slot 1 & Slot 2-only) */
+    const uint8_t ef_iccid[CBD_ICCID_BYTES] = { 0x98, 0x68, 0x00, 0x0e, 0x71, 0x62, 0xaf, 0x30, 0x50, 0x61 };
+    const uint8_t ef_imsi[9] = { 8, 0x49, 0x06, 0x00, 0x21, 0x43, 0x65, 0x87, 0x99 };
+    uint8_t iccid[CBD_ICCID_BYTES] = { 0 }, imsi[CBD_IMSI_BYTES] = { 0 };
+    CHECK(cbd_iccid_from_ef(ef_iccid, sizeof(ef_iccid), iccid) == 1);
+    CHECK(iccid[0] == 0x89 && iccid[1] == 0x86 && iccid[2] == 0x00 && iccid[9] == 0x16);
+    CHECK(cbd_imsi_from_ef(ef_imsi, sizeof(ef_imsi), imsi) == 1);
+    CHECK(imsi[0] == 0x46 && imsi[1] == 0x00 && imsi[2] == 0x01);
+
+    uint8_t act_tlvs[CBD_ACTIVATION_DUAL_TLVS];
+    uint8_t act_sdu[CBD_ACTIVATION_DUAL_TLVS + 16];
+    uint32_t flen = 0;
+
+    /* Slot 1 provisioned: 0x4f=2, 0x50=3, 0x42=iccid, 0x43=imsi, NO 0x51/0x46 */
+    uint32_t n = cbd_activation_state_dual(act_tlvs, sizeof(act_tlvs), 1u, iccid, imsi, 0u, NULL, NULL, 0u, 0u);
+    CHECK(n > 0u);
+    act_sdu[0] = CBQ_QMI_INDICATION; cbd_wr16(act_sdu + 1, 0u);
+    cbd_wr16(act_sdu + 3, CBD_BSP_ACTIVATION_REGISTER); cbd_wr16(act_sdu + 5, n);
+    memcpy(act_sdu + 7, act_tlvs, n);
+    const uint8_t *t = cbd_find(act_sdu, 7u + n, 0x4fu, &flen);
+    CHECK(t && flen == 1u && t[0] == CBD_PROVISIONED);
+    t = cbd_find(act_sdu, 7u + n, 0x50u, &flen);
+    CHECK(t && flen == 1u && t[0] == CBD_CARD_PROVISIONED);
+    CHECK(!cbd_find(act_sdu, 7u + n, 0x51u, &flen));
+    CHECK(cbd_find(act_sdu, 7u + n, 0x42u, &flen) && flen == CBD_ICCID_BYTES);
+    CHECK(cbd_find(act_sdu, 7u + n, 0x43u, &flen) && flen == CBD_IMSI_BYTES);
+    CHECK(!cbd_find(act_sdu, 7u + n, 0x46u, &flen));
+
+    /* Slot 2-only provisioned: 0x4f=2, 0x51=3, 0x46=iccid, 0x47=imsi, NO 0x50/0x42 */
+    n = cbd_activation_state_dual(act_tlvs, sizeof(act_tlvs), 0u, NULL, NULL, 1u, iccid, imsi, 0u, 0u);
+    CHECK(n > 0u);
+    cbd_wr16(act_sdu + 5, n);
+    memcpy(act_sdu + 7, act_tlvs, n);
+    t = cbd_find(act_sdu, 7u + n, 0x4fu, &flen);
+    CHECK(t && flen == 1u && t[0] == CBD_PROVISIONED);
+    CHECK(!cbd_find(act_sdu, 7u + n, 0x50u, &flen));
+    t = cbd_find(act_sdu, 7u + n, 0x51u, &flen);
+    CHECK(t && flen == 1u && t[0] == CBD_CARD_PROVISIONED);
+    CHECK(!cbd_find(act_sdu, 7u + n, 0x42u, &flen));
+    CHECK(cbd_find(act_sdu, 7u + n, 0x46u, &flen) && flen == CBD_ICCID_BYTES);
+    CHECK(cbd_find(act_sdu, 7u + n, 0x47u, &flen) && flen == CBD_IMSI_BYTES);
+
+    /* 5. CommCenter restart / ABP reset recovery: accept mode=1 (LPM) and mode=3 (OFFLINE) */
+    QmStatus dm;
+    memset(&dm, 0, sizeof(dm));
+    dm.operating_mode = 1u;
+    CHECK(qm_abp_reset_firmware_ready(&dm) == 1);
+    dm.operating_mode = 3u;
+    CHECK(qm_abp_reset_firmware_ready(&dm) == 1);
+    dm.hardware_restricted = 1u;
+    CHECK(qm_abp_reset_firmware_ready(&dm) == 0);
+    dm.hardware_restricted = 0u;
+    dm.offline_reason = 1u;
+    CHECK(qm_abp_reset_firmware_ready(&dm) == 0);
+    dm.offline_reason = 0u;
+    dm.operating_mode = 0u; /* handled by bb_abp_reset_reply online path, not lowPower */
+    CHECK(qm_abp_reset_firmware_ready(&dm) == 0);
+    dm.operating_mode = 4u; /* resetting */
+    CHECK(qm_abp_reset_firmware_ready(&dm) == 0);
+    dm.operating_mode = 5u; /* shutting down */
+    CHECK(qm_abp_reset_firmware_ready(&dm) == 0);
+    /* Bootstage helper agrees with mode 0/1/3 = 3, mode 4/5 = 0 */
+    CHECK(xigua_baseband_firmware_bootstage(1u, 1ull, 1ull, 100u, 200u, 1u, 0u) == 3u);
+    CHECK(xigua_baseband_firmware_bootstage(1u, 1ull, 1ull, 100u, 200u, 1u, 1u) == 3u);
+    CHECK(xigua_baseband_firmware_bootstage(1u, 1ull, 1ull, 100u, 200u, 1u, 3u) == 3u);
+    CHECK(xigua_baseband_firmware_bootstage(1u, 1ull, 1ull, 100u, 200u, 1u, 4u) == 0u);
+    CHECK(xigua_baseband_firmware_bootstage(1u, 1ull, 1ull, 100u, 200u, 1u, 5u) == 0u);
+
+#ifdef __cplusplus
+    /* 6. End-to-end Slot-2-only QmStatus + MarbleSockets + marble_radio_can_online_uim */
+    QmStatus u2 = {};
+    u2.cards = 2u;
+    u2.provisioning_index[0] = 0xffffu;
+    u2.provisioning_index[1] = 0xffffu;
+    u2.provisioning_index[2] = 0x0100u;
+    u2.provisioning_index[3] = 0xffffu;
+    u2.card_state[0] = 0u;
+    u2.card_state[1] = 1u;
+    u2.application_count[1] = 1u;
+    u2.application_type[1][0] = 2u;
+    u2.application_state[1][0] = 7u;
+    CHECK(xigua_modem_uim_any_ready(&u2, 1u) == 1);
+    CHECK(xigua_modem_uim_secondary_ready(&u2) == 1);
+    const MarbleSimCards c2 = msCards(u2);
+    MarbleSockets s2 = {};
+    s2.count = 2u;
+    s2.slot[0] = { 1u, 0u, 0u };
+    s2.slot[1] = { 2u, 1u, 2u };
+    volatile int32_t uim2_diag[11] = { 1, 0, 1, 0, 1, 0, -1, -1, 1, 2, 7 };
+    const bool sec_ok = msSecondaryOnly(s2, c2, uim2_diag, true);
+    CHECK(sec_ok == true);
+    CHECK(marble_radio_can_online_uim(dms_off, uim_slot2_only, sec_ok ? 1u : 0u) == 1);
+#endif
+
+    if (!failures) printf("PASS Real-SIM (Slot 1 & Slot 2) Online Transition, BSP Activation & ABP Reset Mode=3 Recovery\n");
+}
+
 int main(void)
 {
     test_control_context_64bit();
@@ -1488,6 +1637,7 @@ int main(void)
     test_sm8550_transport();
     test_nas_plmn_and_ims_pref();
     test_no_sim_absent_and_cellular_settings();
+    test_real_sim_online_and_abp_recovery();
     test_sahara_chip_and_pk_hash();
     test_mpss_proxy_votes_and_irq_wait();
 #ifdef __cplusplus
