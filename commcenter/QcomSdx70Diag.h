@@ -18,6 +18,7 @@ extern "C" {
 #define QCOM_SDX70_DIAG_TFTP_HITS_MAX    8u
 #define QCOM_SDX70_DIAG_TFTP_PATH_MAX    128u
 #define QCOM_SDX70_DIAG_REASON_MAX       24u
+#define QCOM_SDX70_DIAG_CRASH_MAX        160u
 
 struct QcomSdx70DiagCard {
     int32_t card_state;   /* QMI UIM card_state (0=absent,1=present,2=err,3=restricted), -1=missing */
@@ -85,6 +86,18 @@ struct QcomSdx70Diag {
     uint32_t radio_seconds;
 
     char radio_skip_reason[QCOM_SDX70_DIAG_REASON_MAX];
+
+    uint32_t slave_state;
+    uint32_t glink_up;
+    uint32_t glink_broken;
+    uint32_t txq_count;
+    int32_t last_glink_send_rc;
+    uint32_t glink_rx_messages;
+    uint32_t glink_tx_messages;
+    uint32_t glink_dropped;
+    uint32_t smp2p_val;
+    uint32_t smp2p_transitions;
+    char mpss_crash[QCOM_SDX70_DIAG_CRASH_MAX];
 
     uint32_t rmtfs_opens;
     uint32_t rmtfs_reads;
@@ -182,6 +195,156 @@ static inline void qcom_sdx70_diag_record_skip(struct QcomSdx70Diag *d, const ch
                                    reason ? reason : "none")) {
         d->dirty = 1u;
     }
+}
+
+static inline void qcom_sdx70_diag_record_mpss_crash(struct QcomSdx70Diag *d,
+                                                     const char *raw, size_t raw_len)
+{
+    if (!d) return;
+    char clean[QCOM_SDX70_DIAG_CRASH_MAX];
+    size_t i = 0u;
+    if (raw) {
+        while (i + 1u < sizeof(clean) && i < raw_len && raw[i] != '\0') {
+            const unsigned char ch = (unsigned char)raw[i];
+            if (ch == '\r' || ch == '\n' || ch == '\t')
+                clean[i] = ' ';
+            else if (ch >= 0x20u && ch <= 0x7eu)
+                clean[i] = (char)ch;
+            else
+                clean[i] = '?';
+            ++i;
+        }
+    }
+    while (i > 0u && clean[i - 1u] == ' ') --i;
+    clean[i] = '\0';
+    if (qcom_sdx70_diag_copy_ascii(d->mpss_crash, sizeof(d->mpss_crash), clean))
+        d->dirty = 1u;
+}
+
+static inline void qcom_sdx70_diag_set_link(struct QcomSdx70Diag *d,
+                                            uint32_t slave_state,
+                                            uint32_t glink_up,
+                                            uint32_t glink_broken,
+                                            uint32_t txq_count,
+                                            int32_t last_glink_send_rc,
+                                            uint32_t glink_rx_messages,
+                                            uint32_t glink_tx_messages,
+                                            uint32_t glink_dropped,
+                                            uint32_t smp2p_val,
+                                            uint32_t smp2p_transitions)
+{
+    if (!d) return;
+    if (d->slave_state != slave_state ||
+        d->glink_up != glink_up ||
+        d->glink_broken != glink_broken ||
+        d->txq_count != txq_count ||
+        d->last_glink_send_rc != last_glink_send_rc ||
+        d->glink_rx_messages != glink_rx_messages ||
+        d->glink_tx_messages != glink_tx_messages ||
+        d->glink_dropped != glink_dropped ||
+        d->smp2p_val != smp2p_val ||
+        d->smp2p_transitions != smp2p_transitions) {
+        d->dirty = 1u;
+    }
+    d->slave_state = slave_state;
+    d->glink_up = glink_up;
+    d->glink_broken = glink_broken;
+    d->txq_count = txq_count;
+    d->last_glink_send_rc = last_glink_send_rc;
+    d->glink_rx_messages = glink_rx_messages;
+    d->glink_tx_messages = glink_tx_messages;
+    d->glink_dropped = glink_dropped;
+    d->smp2p_val = smp2p_val;
+    d->smp2p_transitions = smp2p_transitions;
+}
+
+static inline size_t qcom_sdx70_diag_fmt_str(char *dst, size_t pos, size_t cap, const char *s)
+{
+    if (!dst || !cap || !s) return pos;
+    while (pos + 1u < cap && *s) {
+        dst[pos++] = *s++;
+    }
+    dst[pos] = '\0';
+    return pos;
+}
+
+static inline size_t qcom_sdx70_diag_fmt_u32(char *dst, size_t pos, size_t cap, uint32_t val)
+{
+    char tmp[11];
+    size_t n = 0u;
+    do {
+        tmp[n++] = (char)('0' + (val % 10u));
+        val /= 10u;
+    } while (val != 0u);
+    while (n > 0u && pos + 1u < cap) {
+        dst[pos++] = tmp[--n];
+    }
+    if (cap) dst[pos] = '\0';
+    return pos;
+}
+
+static inline size_t qcom_sdx70_diag_fmt_i32(char *dst, size_t pos, size_t cap, int32_t val)
+{
+    uint32_t mag;
+    if (val < 0) {
+        pos = qcom_sdx70_diag_fmt_str(dst, pos, cap, "-");
+        mag = 0u - (uint32_t)val;
+    } else {
+        mag = (uint32_t)val;
+    }
+    return qcom_sdx70_diag_fmt_u32(dst, pos, cap, mag);
+}
+
+static inline size_t qcom_sdx70_diag_fmt_hex32(char *dst, size_t pos, size_t cap, uint32_t val)
+{
+    static const char hex[] = "0123456789abcdef";
+    char tmp[9];
+    size_t n = 0u;
+    do {
+        tmp[n++] = hex[val & 0xfu];
+        val >>= 4u;
+    } while (val != 0u);
+    while (n > 0u && pos + 1u < cap) {
+        dst[pos++] = tmp[--n];
+    }
+    if (cap) dst[pos] = '\0';
+    return pos;
+}
+
+static inline void qcom_sdx70_diag_format_link(const struct QcomSdx70Diag *d, char *out, size_t cap)
+{
+    if (!out || !cap) return;
+    out[0] = '\0';
+    if (!d) return;
+    size_t pos = 0u;
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, "slave=0x");
+    pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->slave_state);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " glink=");
+    pos = qcom_sdx70_diag_fmt_u32(out, pos, cap, d->glink_up);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, "/");
+    pos = qcom_sdx70_diag_fmt_u32(out, pos, cap, d->glink_broken);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " txq=");
+    pos = qcom_sdx70_diag_fmt_u32(out, pos, cap, d->txq_count);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, "/");
+    pos = qcom_sdx70_diag_fmt_i32(out, pos, cap, d->last_glink_send_rc);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " rx=");
+    pos = qcom_sdx70_diag_fmt_u32(out, pos, cap, d->glink_rx_messages);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " tx=");
+    pos = qcom_sdx70_diag_fmt_u32(out, pos, cap, d->glink_tx_messages);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " drop=");
+    (void)qcom_sdx70_diag_fmt_u32(out, pos, cap, d->glink_dropped);
+}
+
+static inline void qcom_sdx70_diag_format_smp2p(const struct QcomSdx70Diag *d, char *out, size_t cap)
+{
+    if (!out || !cap) return;
+    out[0] = '\0';
+    if (!d) return;
+    size_t pos = 0u;
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, "val=0x");
+    pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->smp2p_val);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " chg=");
+    (void)qcom_sdx70_diag_fmt_u32(out, pos, cap, d->smp2p_transitions);
 }
 
 static inline void qcom_sdx70_diag_record_tftp_stat(struct QcomSdx70Diag *d,

@@ -170,6 +170,7 @@ constexpr uint32_t kGlinkTxItem     = 479u;
 constexpr uint32_t kGlinkRxItem     = 480u;
 constexpr uint32_t kSmp2pInItem     = 0x1b3u;
 constexpr uint32_t kSmp2pOutItem    = 0x1acu;
+constexpr uint32_t kMpssCrashItem   = 421u; /* SMEM_SSR_REASON_MSS0 (Linux qcom_q6v5.c crash_reason_smem) */
 constexpr uint32_t kSmp2pFatal      = QCOM_SDX70_SMP2P_FATAL;
 constexpr uint32_t kSmp2pReady      = QCOM_SDX70_SMP2P_READY;
 constexpr uint32_t kSmp2pHandover   = QCOM_SDX70_SMP2P_HANDOVER;
@@ -302,6 +303,13 @@ static bool gIpaFwLoaded = false;
 static unsigned radioSeconds = 0;
 
 static MmioWindow gSmemW, gMutexW, gIpccW, gRscW, gQmpW, gLowMetaW, ipaConfig, ipaGsi, ipaSmmu;
+static QcomSmem gSmem;
+static QcomSmemPartition gMpssPart;
+static bool gMpssPartValid;
+static bool gCrashReasonRead;
+static uint32_t gLastSmp2pVal;
+static uint32_t gSmp2pTransitions;
+static int32_t gLastGlinkSendRc;
 static QcomRscLayout gRscLayout;
 static bool gRscLayoutValid;
 static QcomSdx70ProxyVotes gProxyVotes;
@@ -830,6 +838,54 @@ static int openAndSendQmpLoadState()
 }
 
 static int bringUpIpaStackV55();
+static void reconcileControl();
+static void syncDiagAndPublish(bool force);
+
+static void readMpssCrashReason()
+{
+    if (gCrashReasonRead || !gSmem.base || !gSmemW.va) return;
+    gCrashReasonRead = true;
+
+    uint32_t off = 0, sz = 0;
+    int rc = QcomSmemMissing;
+    const char *where = "mpss";
+    if (gMpssPartValid)
+        rc = qcom_smem_find(&gSmem, &gMpssPart, kMpssCrashItem, &off, &sz);
+    if (rc != QcomSmemOk) {
+        QcomSmemPartition globalPart = {};
+        if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &globalPart) == QcomSmemOk) {
+            rc = qcom_smem_find(&gSmem, &globalPart, kMpssCrashItem, &off, &sz);
+            where = "global";
+        }
+    }
+    if (rc != QcomSmemOk || !sz || off >= gSmem.size || sz > gSmem.size - off) {
+        qcom_sdx70_diag_record_mpss_crash(&gDiag, "smem_missing", 12u);
+        IOLog("[sdx70] MPSS fatal crash reason SMEM %u unavailable (rc=%d sz=%u)\n",
+              kMpssCrashItem, rc, sz);
+        return;
+    }
+    const size_t n = sz < 256u ? size_t(sz) : 256u;
+    char raw[256] = {};
+    if (!(off & 3u)) {
+        for (size_t i = 0; i < n; i += 4u) {
+            const uint32_t w = qcom_smem_read32(&gSmem, off + uint32_t(i));
+            const size_t rem = n - i;
+            const size_t take = rem < 4u ? rem : 4u;
+            memcpy(raw + i, &w, take);
+        }
+    } else {
+        volatile const uint8_t *src = gSmemW.va + off;
+        for (size_t i = 0; i < n; ++i) raw[i] = char(src[i]);
+    }
+    if (!raw[0]) {
+        qcom_sdx70_diag_record_mpss_crash(&gDiag, "empty", 5u);
+    } else {
+        qcom_sdx70_diag_record_mpss_crash(&gDiag, raw, n);
+    }
+    IOLog("[sdx70] MPSS fatal crash reason (SMEM %u/%s, %u B): %s\n",
+          kMpssCrashItem, where, sz,
+          gDiag.mpss_crash[0] ? gDiag.mpss_crash : "<empty>");
+}
 
 static void pollSmp2p()
 {
@@ -837,7 +893,18 @@ static void pollSmp2p()
     uint32_t val = 0, changed = 0;
     if (qcom_smp2p_service(&gSmp2p, "slave-kernel", &val, &changed)) kickSmp2p();
     native_sdx70_boot_stats[10] = int32_t(val);
-    if (val & kSmp2pFatal) gSlave |= kFatal;
+    if (val != gLastSmp2pVal) {
+        gLastSmp2pVal = val;
+        gSmp2pTransitions++;
+    }
+    const bool fatalNow = (val & kSmp2pFatal) != 0u;
+    const bool wasFatal = (gSlave & kFatal) != 0u;
+    if (fatalNow) gSlave |= kFatal;
+    if (fatalNow && (!wasFatal || !gCrashReasonRead)) {
+        readMpssCrashReason();
+        reconcileControl();
+        syncDiagAndPublish(true);
+    }
 
     /* Release APPS_RSC cx.lvl & mss.lvl proxy votes once MPSS asserts SMP2P handover
      * (bit 2, matching Linux qcom_q6v5_pas.c and AdspProbe.cpp), or on fatal crash. */
@@ -2011,6 +2078,17 @@ static void syncDiagAndPublish(bool force)
     gDiag.uim_ready_sec = uint8_t(native_xigua_uim[4] ? 1u : 0u);
     gDiag.secondary_only = msSecondaryOnly(ms.sockets, ms.cards, native_xigua_uim, native_xigua_nas2[0]) ? 1u : 0u;
     gDiag.sim_ready_mask = ms.cards.readyMask;
+    qcom_sdx70_diag_set_link(&gDiag,
+                             gSlave,
+                             __atomic_load_n(&gGlinkUp, __ATOMIC_ACQUIRE),
+                             gGlink.broken,
+                             __atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE),
+                             gLastGlinkSendRc,
+                             gGlink.rx_messages,
+                             gGlink.tx_messages,
+                             gGlink.dropped,
+                             gLastSmp2pVal,
+                             gSmp2pTransitions);
     if (gDiag.rmtfs_opens != gRmtfs.opens || gDiag.rmtfs_reads != gRmtfs.reads ||
         gDiag.rmtfs_writes != gRmtfs.writes || gDiag.rmtfs_errors != gRmtfs.errors ||
         gDiag.tftp_rrq != gTftp.rrq_count || gDiag.tftp_wrq != gTftp.wrq_count ||
@@ -2179,6 +2257,8 @@ static void tryRadioOnline()
 
 static void queryRadio(bool uimOnly)
 {
+    if (!xiguaAdmitted || !__atomic_load_n(&gGlinkUp, __ATOMIC_ACQUIRE) || (gSlave & kFatal))
+        return;
     for (unsigned i = 0; i < 4u; ++i) {
         if (uimOnly && i != 1u) continue;
         RadioPeer &peer = radioPeers[i];
@@ -2262,8 +2342,13 @@ static int tftpUnlinkLogged(void *ctx, const char *relPath)
 
 static int qrtrLinkSend(void *, uint32_t, uint32_t, uint32_t, const void *pkt, uint32_t len)
 {
-    if (!gIpcrtrCh) return -1;
-    return qcom_glink_send(&gGlink, gIpcrtrCh, pkt, len) == QcomGlinkOk ? 0 : -1;
+    if (!gIpcrtrCh) {
+        gLastGlinkSendRc = QcomGlinkNotOpen;
+        return -1;
+    }
+    const int rc = qcom_glink_send(&gGlink, gIpcrtrCh, pkt, len);
+    gLastGlinkSendRc = rc;
+    return rc == QcomGlinkOk ? 0 : -1;
 }
 
 static int tftpSendBridge(void *, uint32_t local, uint32_t node, uint32_t port,
@@ -2748,6 +2833,17 @@ static void sendInitialQrtrHello()
                     QRTR_TYPE_HELLO, body, sizeof(body));
 }
 
+static uint32_t drainTxQueue()
+{
+    if (!gTxLock) return 0u;
+    IOLockLock(gTxLock);
+    const uint32_t drained = gTxCount;
+    gTxHead = 0u;
+    __atomic_store_n(&gTxCount, 0u, __ATOMIC_RELEASE);
+    IOLockUnlock(gTxLock);
+    return drained;
+}
+
 static void onGlinkState(void *, QcomGlinkChannel *, int up)
 {
     if (!up) {
@@ -2772,7 +2868,12 @@ static void onGlinkState(void *, QcomGlinkChannel *, int up)
         gIpaInitSentMs = 0;
         for (auto &peer : radioPeers) peer = { 0, 0, peer.txn, false };
         msReset();
+        const uint32_t drained = drainTxQueue();
         reconcileControl();
+        IOLog("[sdx70] GLINK IPCRTR down (broken=%u drained=%u rx=%u tx=%u drop=%u send_rc=%d slave=0x%x)\n",
+              (unsigned)gGlink.broken, drained, gGlink.rx_messages, gGlink.tx_messages,
+              gGlink.dropped, (int)gLastGlinkSendRc, gSlave);
+        syncDiagAndPublish(true);
         return;
     }
     __atomic_store_n(&gGlinkUp, 1u, __ATOMIC_RELEASE);
@@ -2893,6 +2994,9 @@ static void mpssWorkerMain(void *, wait_result_t)
         native_sdx70_boot_stats[0] = -2;
         return;
     }
+    gSmem = smem;
+    gMpssPart = mpssPart;
+    gMpssPartValid = true;
 
     /* 2. Allocate IPA SMEM item 497 (0xb000) in mpssPart (HOST_APPS=0, HOST_MPSS=1) before MPSS cold boot */
     if (native_ipa_complete[0])
@@ -2956,7 +3060,10 @@ static void mpssWorkerMain(void *, wait_result_t)
         (void)__atomic_exchange_n(&gWakeFlags, 0u, __ATOMIC_SEQ_CST);
 
         pollSmp2p();
-        (void)qcom_glink_poll(&gGlink);
+        if (qcom_glink_poll(&gGlink) == QcomGlinkCorrupt &&
+            __atomic_load_n(&gGlinkUp, __ATOMIC_ACQUIRE)) {
+            onGlinkState(nullptr, gIpcrtrCh, 0);
+        }
         const bool glinkUp = __atomic_load_n(&gGlinkUp, __ATOMIC_ACQUIRE) != 0u;
         if (glinkUp) {
             if (!gQrtr.hello_sent) sendInitialQrtrHello();
