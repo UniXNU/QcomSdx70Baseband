@@ -285,6 +285,9 @@ static uint32_t gSlave = 0;
 static uint32_t gWakeFlags = 0;
 static uint32_t ipaSubscriber = 0;
 static uint32_t ipaFaultIntid = 0;
+static uint16_t gIpaInitTxn = 1u;
+static uint64_t gIpaInitSentMs = 0;
+static uint32_t gIpaInitAttempts = 0;
 static int32_t gIpaFailDiag = 0;
 static unsigned radioSeconds = 0;
 
@@ -1639,10 +1642,10 @@ static int bringUpIpaStackV55()
     const size_t n = qcom_ipa_v55_init_request(
         ipaDma.request, sizeof(ipaDma.request), 1u, flavor, shared,
         CI_PLATFORM_MSM_ANDROID, smem_sz, uint32_t(kSmemBase) + smem_off);
-    if (n != 189u) {
+    if (n != QCOM_IPA_V55_INIT_REQ_LEN) {
         gIpaFailDiag = kIpaErrInitReq;
         native_ipa_init[1] = -EINVAL;
-        IOLog("[sdx70] IPA INIT_DRIVER build failed len=%zu\n", n);
+        IOLog("[sdx70] IPA INIT_DRIVER build failed len=%zu (exp=%u)\n", n, (unsigned)QCOM_IPA_V55_INIT_REQ_LEN);
         return -EINVAL;
     }
     native_ipa_dma[4] = int32_t(n);
@@ -1988,11 +1991,64 @@ static bool handleIpaFilters(const struct ci_msg &msg, uint32_t node, uint32_t p
     return !v[16];
 }
 
+static void sendIpaInitDriver(uint32_t node, uint32_t port, bool isRetry)
+{
+    if (!port || node == QCOM_QRTR_NODE_BROADCAST ||
+        native_ipa_dma[4] != int32_t(QCOM_IPA_V55_INIT_REQ_LEN) || observeIpaAp())
+        return;
+    if (isRetry) {
+        gIpaInitTxn = (gIpaInitTxn >= 0xfffeu) ? 1u : uint16_t(gIpaInitTxn + 1u);
+    } else {
+        gIpaInitTxn = 1u;
+    }
+    ipaDma.request[1] = uint8_t(gIpaInitTxn & 0xffu);
+    ipaDma.request[2] = uint8_t((gIpaInitTxn >> 8) & 0xffu);
+    const int rc = qrtrEmit(QCOM_QRTR_DATA, kIpaClientPort, node, port,
+                            ipaDma.request, uint32_t(native_ipa_dma[4]));
+    native_ipa_init[12] = rc;
+    IOLog("[sdx70] IPA INIT_DRIVER (0x21) tx attempt=%u txn=%u len=%d -> node=%u port=%u rc=%d\n",
+          gIpaInitAttempts + 1u, (unsigned)gIpaInitTxn, (int)native_ipa_dma[4], node, port, rc);
+    if (!rc) {
+        native_ipa_init[0] = 4;
+        gIpaInitSentMs = mft_ms64();
+        gIpaInitAttempts++;
+    }
+}
+
+static void pollIpaInitRetry()
+{
+    if (!native_ipa_complete[0] || !native_ipa_host[1] || gRemoteNode == QCOM_QRTR_NODE_BROADCAST ||
+        native_ipa_dma[4] != int32_t(QCOM_IPA_V55_INIT_REQ_LEN) || observeIpaAp())
+        return;
+    if (native_ipa_init[0] == 3 && !native_ipa_init[1]) {
+        sendIpaInitDriver(gRemoteNode, uint32_t(native_ipa_host[1]), false);
+    } else if (native_ipa_init[0] == 4 && gIpaInitAttempts < 5u &&
+               (mft_ms64() - gIpaInitSentMs) >= 5000ull) {
+        sendIpaInitDriver(gRemoteNode, uint32_t(native_ipa_host[1]), true);
+    }
+}
+
 static void handleIpaHost(uint32_t src_node, uint32_t src_port, const uint8_t *body, uint32_t len)
 {
-    if (src_node != gRemoteNode || !src_port) return;
+    if (gRemoteNode == QCOM_QRTR_NODE_BROADCAST &&
+        src_node != QCOM_QRTR_NODE_BROADCAST && src_node != kLocalNode)
+        gRemoteNode = src_node;
+
     struct ci_msg m = {};
-    if (!ci_parse(body, len, &m) || len != CI_QMI_HDR + m.tlv_len || m.type != CI_QMI_REQUEST) {
+    const bool parsed = ci_parse(body, len, &m) && len == CI_QMI_HDR + m.tlv_len;
+    uint16_t qerr = 0;
+    const int qres = parsed ? ci_result(&m, &qerr) : -1;
+    static uint32_t ipaHostLogs;
+    if (ipaHostLogs < 64u) {
+        ipaHostLogs++;
+        IOLog("[sdx70] IPA host rx: node=%u(rem=%u) port=%u len=%u ok=%d type=%u id=0x%x txn=%u qres=%d qerr=0x%x\n",
+              src_node, gRemoteNode, src_port, len, parsed ? 1 : 0,
+              parsed ? (unsigned)m.type : 0xffu, parsed ? (unsigned)m.id : 0u,
+              parsed ? (unsigned)m.txn : 0u, qres, (unsigned)qerr);
+    }
+
+    if (src_node != gRemoteNode || !src_port) return;
+    if (!parsed || m.type != CI_QMI_REQUEST) {
         native_ipa_host[6] = native_ipa_host[6] + 1;
         return;
     }
@@ -2036,6 +2092,14 @@ static void handleIpaHost(uint32_t src_node, uint32_t src_port, const uint8_t *b
     } else if (native_ipa_complete[1] == 1) {
         ci_on_driver_init_complete_answered(&gIpaHs);
     }
+    /* If modem sent 0x20/0x35 while INIT_DRIVER was queued/raced, drive INIT_DRIVER cleanly. */
+    if (native_ipa_host[1] > 0 && native_ipa_dma[4] == int32_t(QCOM_IPA_V55_INIT_REQ_LEN)) {
+        if (native_ipa_init[0] == 3 && !native_ipa_init[1])
+            sendIpaInitDriver(src_node, uint32_t(native_ipa_host[1]), false);
+        else if (native_ipa_init[0] == 4 && gIpaInitAttempts < 5u &&
+                 (mft_ms64() - gIpaInitSentMs) >= 2000ull)
+            sendIpaInitDriver(src_node, uint32_t(native_ipa_host[1]), true);
+    }
     finishIpaHandshake();
     native_ipa_host[4] = int32_t(gIpaHs.indication_requested);
     native_ipa_host[5] = int32_t(gIpaHs.uc_ready);
@@ -2044,6 +2108,19 @@ static void handleIpaHost(uint32_t src_node, uint32_t src_port, const uint8_t *b
 static void ipaInitReply(uint32_t src_node, uint32_t src_port, const uint8_t *body, uint32_t len)
 {
     auto *v = native_ipa_init;
+    struct ci_msg m = {};
+    const bool parsed = ci_parse(body, len, &m) && len == CI_QMI_HDR + m.tlv_len;
+    uint16_t qerr = 0;
+    const int qres = parsed ? ci_result(&m, &qerr) : -1;
+    static uint32_t ipaClientLogs;
+    if (ipaClientLogs < 64u) {
+        ipaClientLogs++;
+        IOLog("[sdx70] IPA client rx: node=%u(rem=%u) port=%u(exp=%d) len=%u st=%d ok=%d type=%u id=0x%x txn=%u(exp<=%u) qres=%d qerr=0x%x\n",
+              src_node, gRemoteNode, src_port, (int)native_ipa_host[1], len, (int)v[0],
+              parsed ? 1 : 0, parsed ? (unsigned)m.type : 0xffu, parsed ? (unsigned)m.id : 0u,
+              parsed ? (unsigned)m.txn : 0u, (unsigned)gIpaInitTxn, qres, (unsigned)qerr);
+    }
+
     if (src_node != gRemoteNode || src_port != uint32_t(native_ipa_host[1]) || !src_port) return;
 
     auto *q = native_ipa_notify;
@@ -2066,10 +2143,8 @@ static void ipaInitReply(uint32_t src_node, uint32_t src_port, const uint8_t *bo
     }
 
     if (v[0] != 4) return;
-    struct ci_msg m = {};
     struct ci_init_driver_rsp dr = {};
-    if (!ci_parse(body, len, &m) || len != CI_QMI_HDR + m.tlv_len ||
-        m.txn != 1u || !ci_init_driver_rsp_parse(&m, &dr))
+    if (!parsed || m.txn < 1u || m.txn > gIpaInitTxn || !ci_init_driver_rsp_parse(&m, &dr))
         return;
     v[13] = int32_t(dr.error);
     v[14] = dr.has_ctrl ? int32_t(dr.ctrl_end_pt) : -1;
@@ -2112,12 +2187,21 @@ static void onQrtrServer(void *, uint32_t svc, uint32_t inst, uint32_t node, uin
     if (svc == QCOM_SDX70_SVC_LOC && gGnssCb.on_loc_server)
         gGnssCb.on_loc_server(gGnssCb.context, inst, node, port, port != 0u);
 
+    if (svc == CI_IPA_SERVICE) {
+        IOLog("[sdx70] IPA QRTR NEW_SERVER svc=0x31 inst=0x%x node=%u(rem=%u) port=%u init_st=%d req_len=%d\n",
+              inst, node, gRemoteNode, port, (int)native_ipa_init[0], (int)native_ipa_dma[4]);
+    }
     if (ci_is_modem_service(svc, inst) && node == gRemoteNode && port) {
+        if (native_ipa_host[1] && uint32_t(native_ipa_host[1]) != port && native_ipa_init[0] >= 4) {
+            native_ipa_init[0] = 3;
+            native_ipa_init[17] = 0;
+            gIpaInitAttempts = 0;
+            gIpaInitSentMs = 0;
+        }
         native_ipa_host[1] = int32_t(port);
-        if (native_ipa_init[0] == 3 && !native_ipa_init[1] && native_ipa_dma[4] > 0 && !observeIpaAp()) {
-            native_ipa_init[12] = qrtrEmit(QCOM_QRTR_DATA, kIpaClientPort, node, port,
-                                           ipaDma.request, uint32_t(native_ipa_dma[4]));
-            if (!native_ipa_init[12]) native_ipa_init[0] = 4;
+        if (native_ipa_init[0] == 3 && !native_ipa_init[1] &&
+            native_ipa_dma[4] == int32_t(QCOM_IPA_V55_INIT_REQ_LEN) && !observeIpaAp()) {
+            sendIpaInitDriver(node, port, false);
         }
     }
 
@@ -2146,6 +2230,12 @@ static void onQrtrDelServer(void *, uint32_t svc, uint32_t inst, uint32_t node, 
     if (svc == CI_IPA_SERVICE && node == gRemoteNode && port == uint32_t(native_ipa_host[1])) {
         native_ipa_notify[7] = 0;
         native_ipa_host[1] = 0;
+        if (native_ipa_init[0] >= 4) {
+            native_ipa_init[0] = 3;
+            native_ipa_init[17] = 0;
+            gIpaInitAttempts = 0;
+            gIpaInitSentMs = 0;
+        }
     }
     if (svc == QCOM_SDX70_SVC_LOC && gGnssCb.on_loc_server)
         gGnssCb.on_loc_server(gGnssCb.context, inst, node, port, false);
@@ -2280,6 +2370,12 @@ static void onGlinkState(void *, QcomGlinkChannel *, int up)
         ci_teardown(&gIpaHs);
         native_ipa_host[1] = 0;
         native_ipa_host[4] = 0;
+        if (native_ipa_init[0] >= 4) {
+            native_ipa_init[0] = 3;
+            native_ipa_init[17] = 0;
+        }
+        gIpaInitAttempts = 0;
+        gIpaInitSentMs = 0;
         for (auto &peer : radioPeers) peer = { 0, 0, peer.txn, false };
         msReset();
         reconcileControl();
@@ -2484,6 +2580,7 @@ static void mpssWorkerMain(void *, wait_result_t)
             native_sdx70_boot_stats[15] = gBasebandConfigured ? 1 : 0;
         }
         flushTxQueue();
+        pollIpaInitRetry();
         maybePublishWanRules();
         notifyWanRules();
         reconcileControl();

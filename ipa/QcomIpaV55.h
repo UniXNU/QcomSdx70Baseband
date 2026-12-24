@@ -149,10 +149,19 @@ static const uint32_t qcom_ipa_v55_rsrc_dst[QCOM_IPA_V55_DST_RSRC_TYPES][QCOM_IP
 #define QCOM_IPA_SRAM_STATS_FR          0x2cd0u
 #define QCOM_IPA_SRAM_STATS_FR_SZ       0x0ba0u
 #define QCOM_IPA_SRAM_STATS_DROP        0x3870u
+#define QCOM_IPA_SRAM_STATS_DROP_SZ     0x0020u
 #define QCOM_IPA_SRAM_MODEM             0x3898u
 #define QCOM_IPA_SRAM_MODEM_SZ          0x0d48u
 #define QCOM_IPA_SRAM_PDN_CONFIG        0x4ee8u
 #define QCOM_IPA_SRAM_PDN_CONFIG_SZ     0x0100u
+
+/* SM8550 IPA v5.5 Q6 FnR stats slice inside IPA_MEM_STATS_FILTER_ROUTE (0x2cd0, 0x0ba0 = 186 * 16 B):
+ * AP owns indices 0..127 (0x800 B); modem Q6 owns indices 128..179 (52 * 16 B = 0x340 B; 180 * 16 = 0xb40 <= 0xba0).
+ * Verified against Linux ipa_data-v5.5.c and SM8550 dataipa ipa_i.h / ipa_qmi_service.c. */
+#define QCOM_IPA_V55_Q6_FNR_START_IDX   128u
+#define QCOM_IPA_V55_Q6_FNR_COUNT       52u
+#define QCOM_IPA_V55_Q6_FNR_END_IDX     (QCOM_IPA_V55_Q6_FNR_START_IDX + QCOM_IPA_V55_Q6_FNR_COUNT - 1u)
+#define QCOM_IPA_V55_Q6_FNR_STATS_SIZE  (QCOM_IPA_V55_Q6_FNR_COUNT * 16u)
 
 /* Validate dynamic IPA_FLAVOR_0 and IPA_SHARED_MEM_SIZE hardware words.
  * SM8550 IPA v5.5 has >= 24 endpoints, >= 6 src / 7 dst groups, and >= 0x5000 SRAM

@@ -17,15 +17,16 @@ static bool bb_xigua_register_control(unsigned slot, IOService *service)
 {
   if (!service || slot >= XIGUA_CTRL_COUNT) return false;
   IOLockLock(bb_lock);
-  if (slot == XIGUA_CTRL_PCI) bb_pci_control = service;
+  if (slot == XIGUA_CTRL_PCI || (slot == XIGUA_CTRL_PCI_MAV && !bb_pci_control)) bb_pci_control = service;
   const bool ok = xigua_bootstage_sync_register(&bb_bootstage_sync, slot, service, bb_xigua_apply_bootstage) != 0u;
   IOLockUnlock(bb_lock);
   return ok;
 }
 // The stock ABP/ACIPC control services publish a 32-bit bootstage. Both iOS
 // readers consider values below two down; the stock driver uses three for
-// its completed transition. Keep all 3 control services (AppleBasebandPCIControl,
-// AppleConvergedIPCBBControl, IOAppleConvergedIPCControl) synchronized together.
+// its completed transition. Keep all 4 control services (AppleBasebandPCIControl,
+// AppleConvergedIPCBBControl, IOAppleConvergedIPCControl, AppleBasebandPCIMAVControl)
+// synchronized together.
 static void bb_xigua_publish_bootstage(unsigned stage)
 {
   if (stage == bb_pci_bootstage) return;

@@ -620,8 +620,11 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     bb_push(channel, bb_out, r.len);
     if (r.service==0x2cu && r.local_port && cbq_rd16(data+CBQ_HDR+2)==CBQ_CTL_GET_CLIENT_ID)
       ++native_xigua_mfse[0];
-    // The first WDS client ABM takes: set the data port up as ModemManager does before its first bind.
-    if (r.service == CBD_SVC_WDS && r.local_port && cbq_rd16(data + CBQ_HDR + 2) == CBQ_CTL_GET_CLIENT_ID) bb_data_start();
+    // The first WDS client ABM takes: set the data port up as ModemManager does before its first bind,
+    // unless IPA INIT_DRIVER is still in flight (MarbleDataOwner will run DPM/WDA as soon as it completes).
+    if (r.service == CBD_SVC_WDS && r.local_port && cbq_rd16(data + CBQ_HDR + 2) == CBQ_CTL_GET_CLIENT_ID &&
+        !(native_xigua_data[0] && marble_data_ipa_deferring()))
+      bb_data_start();
     if (bb_qmux.ctl_other != bb_ctl_logged) {
       bb_ctl_logged = bb_qmux.ctl_other;
       printf("COACHZ baseband: CTL message 0x%x accepted without action\n", (uint32_t)(data[CBQ_HDR + 2] | data[CBQ_HDR + 3] << 8));
@@ -823,6 +826,13 @@ static IOReturn bb_reply(IOExternalMethodArguments *args, IOReturn result, uint3
   return CoachzBasebandAsync::send(reference, result, values, count);
 }
 
+// Persistent diagnostic counters surviving msgbuf wraps.
+static uint32_t bb_ctrl_opens[XIGUA_CTRL_COUNT];
+static uint32_t bb_baseband_opens, bb_if_uc_pci, bb_if_uc_acipc;
+static uint64_t bb_ctl_sel_mask;
+static uint32_t bb_ctl_power_on, bb_ctl_power_off, bb_ctl_reset_calls, bb_ctl_last_sel;
+extern "C" { extern volatile int32_t native_xigua_bbfw[8] __attribute__((weak)); }
+
 // ------------------------------------------------------------------ AppleBasebandPCIInterface
 class AppleBasebandPCIUserClient : public IOUserClient {
   OSDeclareDefaultStructors(AppleBasebandPCIUserClient)
@@ -854,6 +864,12 @@ public:
   IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) override;
 };
 OSDefineMetaClassAndStructors(AppleBasebandPCIUserClient, IOUserClient)
+
+// V57AP Seatbelt-permitted ACIPC interface UserClient (100% compatible with AppleBasebandPCIUserClient).
+class IOAppleConvergedIPCBBUserClient : public AppleBasebandPCIUserClient {
+  OSDeclareDefaultStructors(IOAppleConvergedIPCBBUserClient)
+};
+OSDefineMetaClassAndStructors(IOAppleConvergedIPCBBUserClient, AppleBasebandPCIUserClient)
 
 IOReturn AppleBasebandPCIUserClient::write(IOExternalMethodArguments *args)
 {
@@ -1092,6 +1108,7 @@ public:
   {
     if (!out) return kIOReturnBadArgument;
     *out = nullptr;
+    __atomic_fetch_add(&bb_if_uc_pci, 1u, __ATOMIC_RELAXED);
     static uint32_t seen;
     if (!(__atomic_fetch_or(&seen, 1u << fChannel, __ATOMIC_RELAXED) & (1u << fChannel)))
       printf("COACHZ baseband: first user client on %s\n", cbh_published[fChannel]);
@@ -1116,6 +1133,17 @@ public:
   }
 };
 OSDefineMetaClassAndStructors(AppleBasebandPCIInterface, IOService)
+
+// V57AP abm-helper Seatbelt-permitted BHI (pbl/sahara) and MHI (qmux*/other) PCI interface subclasses.
+class AppleBasebandPCIBHIInterface : public AppleBasebandPCIInterface {
+  OSDeclareDefaultStructors(AppleBasebandPCIBHIInterface)
+};
+OSDefineMetaClassAndStructors(AppleBasebandPCIBHIInterface, AppleBasebandPCIInterface)
+
+class AppleBasebandPCIMHIInterface : public AppleBasebandPCIInterface {
+  OSDeclareDefaultStructors(AppleBasebandPCIMHIInterface)
+};
+OSDefineMetaClassAndStructors(AppleBasebandPCIMHIInterface, AppleBasebandPCIInterface)
 
 // ------------------------------------------------------------------ AppleBasebandPCIControl
 class AppleBasebandPCIControlUserClient : public IOUserClient {
@@ -1160,6 +1188,17 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleBasebandPCIControlUserClient, IOUserClient)
 
+// V57AP Seatbelt-permitted ACIPC control UserClients (identical selectors/behavior to PCI control UC).
+class IOAppleConvergedIPCControlUserClient : public AppleBasebandPCIControlUserClient {
+  OSDeclareDefaultStructors(IOAppleConvergedIPCControlUserClient)
+};
+OSDefineMetaClassAndStructors(IOAppleConvergedIPCControlUserClient, AppleBasebandPCIControlUserClient)
+
+class IOAppleConvergedIPCBBControlUserClient : public IOAppleConvergedIPCControlUserClient {
+  OSDeclareDefaultStructors(IOAppleConvergedIPCBBControlUserClient)
+};
+OSDefineMetaClassAndStructors(IOAppleConvergedIPCBBControlUserClient, IOAppleConvergedIPCControlUserClient)
+
 template <class Client>
 static IOReturn bb_open(IOService *service, task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **out)
 {
@@ -1190,33 +1229,34 @@ public:
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
-    static uint32_t seen;
-    if (!__atomic_exchange_n(&seen, 1, __ATOMIC_RELAXED)) printf("COACHZ baseband: first user client on AppleBasebandPCIControl\n");
+    if (!__atomic_fetch_add(&bb_ctrl_opens[XIGUA_CTRL_PCI], 1u, __ATOMIC_RELAXED))
+      printf("COACHZ baseband: first user client on AppleBasebandPCIControl\n");
     return bb_open<AppleBasebandPCIControlUserClient>(this, t, s, type, p, out);
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, IOUserClient **out) override { return newUserClient(t, s, type, nullptr, out); }
 };
 OSDefineMetaClassAndStructors(AppleBasebandPCIControl, IOService)
 
-// iOS 18/27 (Mav20..Mav23) ACIPC equivalents of AppleBasebandPCIControl / AppleBasebandPCIInterface.
-class AppleConvergedIPCBBControl : public IOService {
-  OSDeclareDefaultStructors(AppleConvergedIPCBBControl)
+// V57AP abm-helper Seatbelt-permitted MAV control subclass (parallel to AppleBasebandPCIMAVPDPManager).
+class AppleBasebandPCIMAVControl : public AppleBasebandPCIControl {
+  OSDeclareDefaultStructors(AppleBasebandPCIMAVControl)
 public:
   bool start(IOService *provider) override
   {
     if (!IOService::start(provider)) return false;
-    return bb_xigua_register_control(XIGUA_CTRL_ACIPC_BB, this);
+    return bb_xigua_register_control(XIGUA_CTRL_PCI_MAV, this);
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
-    static uint32_t seen;
-    if (!__atomic_exchange_n(&seen, 1, __ATOMIC_RELAXED)) printf("COACHZ baseband: first user client on AppleConvergedIPCBBControl\n");
+    if (!__atomic_fetch_add(&bb_ctrl_opens[XIGUA_CTRL_PCI_MAV], 1u, __ATOMIC_RELAXED))
+      printf("COACHZ baseband: first user client on AppleBasebandPCIMAVControl\n");
     return bb_open<AppleBasebandPCIControlUserClient>(this, t, s, type, p, out);
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, IOUserClient **out) override { return newUserClient(t, s, type, nullptr, out); }
 };
-OSDefineMetaClassAndStructors(AppleConvergedIPCBBControl, IOService)
+OSDefineMetaClassAndStructors(AppleBasebandPCIMAVControl, AppleBasebandPCIControl)
 
+// iOS 18/27 (Mav20..Mav25) ACIPC equivalents of AppleBasebandPCIControl / AppleBasebandPCIInterface.
 class IOAppleConvergedIPCControl : public IOService {
   OSDeclareDefaultStructors(IOAppleConvergedIPCControl)
 public:
@@ -1246,13 +1286,31 @@ public:
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
-    static uint32_t seen;
-    if (!__atomic_exchange_n(&seen, 1, __ATOMIC_RELAXED)) printf("COACHZ baseband: first user client on IOAppleConvergedIPCControl\n");
-    return bb_open<AppleBasebandPCIControlUserClient>(this, t, s, type, p, out);
+    if (!__atomic_fetch_add(&bb_ctrl_opens[XIGUA_CTRL_ACIPC], 1u, __ATOMIC_RELAXED))
+      printf("COACHZ baseband: first user client on IOAppleConvergedIPCControl\n");
+    return bb_open<IOAppleConvergedIPCControlUserClient>(this, t, s, type, p, out);
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, IOUserClient **out) override { return newUserClient(t, s, type, nullptr, out); }
 };
 OSDefineMetaClassAndStructors(IOAppleConvergedIPCControl, IOService)
+
+class AppleConvergedIPCBBControl : public IOAppleConvergedIPCControl {
+  OSDeclareDefaultStructors(AppleConvergedIPCBBControl)
+public:
+  bool start(IOService *provider) override
+  {
+    if (!IOService::start(provider)) return false;
+    return bb_xigua_register_control(XIGUA_CTRL_ACIPC_BB, this);
+  }
+  IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
+  {
+    if (!__atomic_fetch_add(&bb_ctrl_opens[XIGUA_CTRL_ACIPC_BB], 1u, __ATOMIC_RELAXED))
+      printf("COACHZ baseband: first user client on AppleConvergedIPCBBControl\n");
+    return bb_open<IOAppleConvergedIPCBBControlUserClient>(this, t, s, type, p, out);
+  }
+  IOReturn newUserClient(task_t t, void *s, UInt32 type, IOUserClient **out) override { return newUserClient(t, s, type, nullptr, out); }
+};
+OSDefineMetaClassAndStructors(AppleConvergedIPCBBControl, IOAppleConvergedIPCControl)
 
 class IOAppleConvergedIPCInterface : public IOService {
   OSDeclareDefaultStructors(IOAppleConvergedIPCInterface)
@@ -1283,10 +1341,11 @@ public:
   {
     if (!out) return kIOReturnBadArgument;
     *out = nullptr;
+    __atomic_fetch_add(&bb_if_uc_acipc, 1u, __ATOMIC_RELAXED);
     static uint32_t seen;
     if (!(__atomic_fetch_or(&seen, 1u << fChannel, __ATOMIC_RELAXED) & (1u << fChannel)))
       printf("COACHZ baseband: first ACIPC user client on %s\n", cbh_published[fChannel]);
-    AppleBasebandPCIUserClient *client = OSTypeAlloc(AppleBasebandPCIUserClient);
+    IOAppleConvergedIPCBBUserClient *client = OSTypeAlloc(IOAppleConvergedIPCBBUserClient);
     if (!client) return kIOReturnNoMemory;
     client->setChannel(fChannel);
     if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
@@ -1325,6 +1384,13 @@ public:
     IOLockLock(bb_lock);
     const int result = cbc_call(&bb_control, selector, args->scalarInput, args->scalarInputCount, out, &nout);
     const bool reset=selector==CBC_RESET_MODEM || selector==CBC_POWERCYCLE;
+    bb_ctl_last_sel = selector;
+    if (selector < 64u) bb_ctl_sel_mask |= (1ull << selector);
+    if (selector == CBC_POWER && !result) {
+      if (bb_control.powered) bb_ctl_power_on++;
+      else bb_ctl_power_off++;
+    }
+    if (reset && !result) bb_ctl_reset_calls++;
     auto *abp=native_xigua_abp;
     if (abp[0]) {
       if (selector==CBC_RESET_MODEM) maCount(1);
@@ -1335,8 +1401,14 @@ public:
       abp[18]=bb_control.unsupported;abp[19]=bb_control.last_unsupported;
     }
     if (!result && bb_native_control.epoch && (reset || selector==CBC_POWER)) {
-      if (abp[0]) bb_native_boot_retire();
-      else if (reset || !bb_control.powered) bb_native_boot_mode_event(0xff);
+      const unsigned retire = xigua_baseband_boot_power_gate_update(
+          reset ? 1u : 0u, selector==CBC_POWER ? 1u : 0u,
+          bb_control.powered ? 1u : 0u, bb_native_boot_ready_seen ? 1u : 0u,
+          bb_abp_reset.pending ? 1u : 0u, &bb_native_boot_power_gated);
+      if (retire) {
+        if (abp[0]) bb_native_boot_retire();
+        else bb_native_boot_mode_event(0xff);
+      }
       bb_native_power_request(selector);
       if (reset) maReset();
     }
@@ -1362,8 +1434,7 @@ class AppleBaseband : public IOService {
 public:
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
-    static uint32_t seen;
-    if (!__atomic_exchange_n(&seen, 1, __ATOMIC_RELAXED))
+    if (!__atomic_fetch_add(&bb_baseband_opens, 1u, __ATOMIC_RELAXED))
       printf("COACHZ baseband: first user client on AppleBaseband\n");
     return bb_open<AppleBasebandUserClient>(this, t, s, type, p, out);
   }
@@ -1483,24 +1554,38 @@ extern "C" void coachz_baseband_configure(void (*send)(uint32_t, uint32_t, uint3
   bb_del_client = del_client;
   IOService *provider = IOService::getResourceService();
   int made = 0;
+  bool attachedDt = false;
   if (provider) {
-    IOService *service = bb_publish<AppleBaseband>(provider);
+    IORegistryEntry *dtEntry = IORegistryEntry::fromPath("/baseband", gIODTPlane);
+    IOService *dtProvider = OSDynamicCast(IOService, dtEntry);
+    IOService *service = nullptr;
+    if (dtProvider) {
+      service = bb_publish<AppleBaseband>(dtProvider);
+      if (service) attachedDt = true;
+    }
+    if (!service) service = bb_publish<AppleBaseband>(provider);
+    OSSafeReleaseNULL(dtEntry);
     IOLockLock(bb_lock);
     bb_baseband_service = service;
     IOLockUnlock(bb_lock);
     made += service != nullptr;
   }
+  made += provider && bb_publish<AppleBasebandPCIMAVControl>(provider);
   made += provider && bb_publish<AppleBasebandPCIControl>(provider);
   made += provider && bb_publish<AppleConvergedIPCBBControl>(provider);
   made += provider && bb_publish<IOAppleConvergedIPCControl>(provider);
   for (uint32_t c = 0; c < CBH_PUBLISHED; c++) {
-    made += provider && bb_publish<AppleBasebandPCIInterface>(provider, c);
+    if (c == CBH_PBL || c == CBH_SAHARA)
+      made += provider && bb_publish<AppleBasebandPCIBHIInterface>(provider, c);
+    else
+      made += provider && bb_publish<AppleBasebandPCIMHIInterface>(provider, c);
     made += provider && bb_publish<IOAppleConvergedIPCInterface>(provider, c);
   }
   made += provider && bb_publish<AppleBasebandPCIMAVPDPManager>(provider);
   made += provider && bb_publish<AppleIPAppender>(provider);
   bb_published = 1;
-  printf("COACHZ baseband: %d of %u services published (AppleBaseband, PCI and ACIPC controls, %u channels per transport, PDP manager, AppleIPAppender)\n", made, 6u + 2u * CBH_PUBLISHED, CBH_PUBLISHED);
+  printf("COACHZ baseband: %d of %u services published (AppleBaseband@%s, PCI/MAV/ACIPC controls, %u BHI/MHI+ACIPC channels, PDP manager, AppleIPAppender)\n",
+         made, 7u + 2u * CBH_PUBLISHED, attachedDt ? "/baseband" : "IOResources", CBH_PUBLISHED);
 }
 
 extern "C" void coachz_baseband_new_server(uint32_t service, uint32_t version_instance, uint32_t node, uint32_t port)
@@ -1654,6 +1739,30 @@ extern "C" void coachz_baseband_report(unsigned second)
   printf("COACHZ baseband: %u s: %u QMI services, %u clients, dropped %u/%u; sahara state %u, %u executes, %u requests; board calls %u (%u unsupported); data port step %u, %u endpoints named, %u activations\n",
          second, servers, clients, bb_qmux.dropped, bb_tx_dropped, bb_sahara.state, bb_sahara.executes, bb_sahara.requests, bb_control.calls, bb_control.unsupported,
          bb_data.step, bb_endpoint_fixes, bb_activations);
+  printf("COACHZ baseband: %u s: bootstage %u powered %u gate %u bb_opens %u ctl_mask 0x%llx (pwr %u/%u rst %u last %u) ctrl_opens pci=%u mav=%u acbb=%u ac=%u uc pci=%u ac=%u; pbl open=%u reg=%u(%u,%u,%u,%u,%u) img=%u(%u B) hello=%u\n",
+         second, bb_pci_bootstage, (unsigned)bb_control.powered, bb_native_boot_power_gated,
+         __atomic_load_n(&bb_baseband_opens, __ATOMIC_RELAXED),
+         (unsigned long long)bb_ctl_sel_mask, bb_ctl_power_on, bb_ctl_power_off, bb_ctl_reset_calls, bb_ctl_last_sel,
+         __atomic_load_n(&bb_ctrl_opens[XIGUA_CTRL_PCI], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_ctrl_opens[XIGUA_CTRL_PCI_MAV], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_ctrl_opens[XIGUA_CTRL_ACIPC_BB], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_ctrl_opens[XIGUA_CTRL_ACIPC], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_if_uc_pci, __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_if_uc_acipc, __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_pbl_stats[0], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_pbl_stats[5], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_pbl_stats[16], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_pbl_stats[17], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_pbl_stats[18], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_pbl_stats[19], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_pbl_stats[20], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_pbl_stats[4], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_pbl_stats[21], __ATOMIC_RELAXED),
+         __atomic_load_n(&bb_pbl_stats[23], __ATOMIC_RELAXED));
+  volatile int32_t *const bbfw = native_xigua_bbfw;
+  if (bbfw && bbfw[0])
+    printf("COACHZ baseband: %u s: bbfw rc=%d total=%d present=%d extracted=%d ticket=%d chosen=%d active=%d\n",
+           second, (int)bbfw[1], (int)bbfw[2], (int)bbfw[3], (int)bbfw[4], (int)bbfw[5], (int)bbfw[6], (int)bbfw[7]);
   printf("COACHZ qmi: %u s: %u trace lines, %u held back by the budget\n", second, bb_trace_lines, bb_trace_held);
   for (uint32_t c = 0; c < CBH_PUBLISHED; c++) {
     const bb_channel *ch = &bb_ch[c];

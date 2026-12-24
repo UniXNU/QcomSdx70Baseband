@@ -34,6 +34,22 @@ extern const CFStringRef kSCDynamicStoreUseSessionKeys;
 extern const CFStringRef kSCEntNetService;
 extern const CFStringRef kSCPropNetServicePrimaryRank;
 extern const CFStringRef kSCValNetServicePrimaryRankLast;
+#ifdef QCOM_CELLULAR_LINK_IOKIT
+uint32_t IORegistryEntryFromPath(uint32_t mainPort, const char *path);
+CFTypeRef IORegistryEntryCreateCFProperty(uint32_t entry, CFStringRef key,
+                                          CFAllocatorRef allocator, uint32_t options);
+int IOObjectRelease(uint32_t object);
+#endif
+}
+
+static void logLine(const char *msg) {
+    if (!msg || !msg[0]) return;
+    fprintf(stderr, "%s", msg);
+    const int cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+    if (cfd >= 0) {
+        (void)write(cfd, msg, strlen(msg));
+        close(cfd);
+    }
 }
 
 #ifndef QCOM_CELLULAR_AGENT_LABEL
@@ -63,15 +79,28 @@ static bool readChosenBbfwIdentity(char manifestHexOut[97], uint32_t &boardIdOut
     ecidOut = 0;
     haveEcidOut = false;
 
-    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
-    if (!iokit) return false;
     using EntryFromPathFn = uint32_t (*)(uint32_t, const char *);
     using CreatePropFn = CFTypeRef (*)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
     using ReleaseFn = int (*)(uint32_t);
-    auto entryFromPath = reinterpret_cast<EntryFromPathFn>(dlsym(iokit, "IORegistryEntryFromPath"));
-    auto createProp = reinterpret_cast<CreatePropFn>(dlsym(iokit, "IORegistryEntryCreateCFProperty"));
-    auto releaseObj = reinterpret_cast<ReleaseFn>(dlsym(iokit, "IOObjectRelease"));
+#ifdef QCOM_CELLULAR_LINK_IOKIT
+    EntryFromPathFn entryFromPath = &IORegistryEntryFromPath;
+    CreatePropFn createProp = &IORegistryEntryCreateCFProperty;
+    ReleaseFn releaseObj = &IOObjectRelease;
+#else
+    /* Prefer directly linked/loaded IOKit symbols via RTLD_DEFAULT before dlopen fallback. */
+    auto entryFromPath = reinterpret_cast<EntryFromPathFn>(dlsym(RTLD_DEFAULT, "IORegistryEntryFromPath"));
+    auto createProp = reinterpret_cast<CreatePropFn>(dlsym(RTLD_DEFAULT, "IORegistryEntryCreateCFProperty"));
+    auto releaseObj = reinterpret_cast<ReleaseFn>(dlsym(RTLD_DEFAULT, "IOObjectRelease"));
+    if (!entryFromPath || !createProp || !releaseObj) {
+        void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+        if (!iokit) iokit = dlopen("/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit", RTLD_LAZY);
+        if (!iokit) return false;
+        if (!entryFromPath) entryFromPath = reinterpret_cast<EntryFromPathFn>(dlsym(iokit, "IORegistryEntryFromPath"));
+        if (!createProp) createProp = reinterpret_cast<CreatePropFn>(dlsym(iokit, "IORegistryEntryCreateCFProperty"));
+        if (!releaseObj) releaseObj = reinterpret_cast<ReleaseFn>(dlsym(iokit, "IOObjectRelease"));
+    }
     if (!entryFromPath || !createProp || !releaseObj) return false;
+#endif
 
     const uint32_t chosen = entryFromPath(0u, "IODeviceTree:/chosen");
     if (!chosen) return false;
@@ -121,6 +150,16 @@ static bool readChosenBbfwIdentity(char manifestHexOut[97], uint32_t &boardIdOut
     return haveManifest;
 }
 
+static bool pidIsRunningCommCenter(pid_t pid) {
+    if (pid <= 1) return false;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+    struct kinfo_proc kp = {};
+    size_t size = sizeof(kp);
+    if (sysctl(mib, 4u, &kp, &size, nullptr, 0u) != 0 || size < sizeof(kp)) return false;
+    return kp.kp_proc.p_pid == pid && strcmp(kp.kp_proc.p_comm, "CommCenter") == 0 &&
+           kp.kp_proc.p_stat != SZOMB;
+}
+
 static void restartCommCenterIfRunning() {
     int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
     size_t size = 0;
@@ -128,17 +167,52 @@ static void restartCommCenterIfRunning() {
     size += sizeof(struct kinfo_proc) * 16u;
     auto *procs = static_cast<struct kinfo_proc *>(malloc(size));
     if (!procs) return;
+    pid_t pids[8] = {};
+    size_t pidCount = 0;
     if (sysctl(mib, 3u, procs, &size, nullptr, 0u) == 0) {
         const size_t count = size / sizeof(struct kinfo_proc);
-        for (size_t i = 0; i < count; ++i) {
-            if (strcmp(procs[i].kp_proc.p_comm, "CommCenter") == 0 && procs[i].kp_proc.p_pid > 1) {
-                fprintf(stderr, "[qcom-cellular] restarting CommCenter[%d] after first-boot bbfw staging\n",
-                        (int)procs[i].kp_proc.p_pid);
-                (void)kill(procs[i].kp_proc.p_pid, SIGTERM);
+        for (size_t i = 0; i < count && pidCount < 8u; ++i) {
+            if (strcmp(procs[i].kp_proc.p_comm, "CommCenter") == 0 &&
+                procs[i].kp_proc.p_pid > 1 && procs[i].kp_proc.p_stat != SZOMB) {
+                pids[pidCount++] = procs[i].kp_proc.p_pid;
             }
         }
     }
     free(procs);
+    if (!pidCount) return;
+
+    for (size_t i = 0; i < pidCount; ++i) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "[qcom-cellular] sending SIGTERM to CommCenter[%d] after Preboot bbfw staging\n",
+                 (int)pids[i]);
+        logLine(msg);
+        (void)kill(pids[i], SIGTERM);
+    }
+
+    /* Poll up to ~2.0 s for graceful exit before escalating to SIGKILL on any survivor. */
+    for (unsigned poll = 0; poll < 40u; ++poll) {
+        bool anyAlive = false;
+        for (size_t i = 0; i < pidCount; ++i) {
+            if (pidIsRunningCommCenter(pids[i])) {
+                anyAlive = true;
+                break;
+            }
+        }
+        if (!anyAlive) return;
+        usleep(50000u);
+    }
+
+    for (size_t i = 0; i < pidCount; ++i) {
+        if (pidIsRunningCommCenter(pids[i])) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "[qcom-cellular] escalating SIGKILL to CommCenter[%d] for Preboot respawn\n",
+                     (int)pids[i]);
+            logLine(msg);
+            (void)kill(pids[i], SIGKILL);
+        }
+    }
 }
 
 static NSString *const serviceID = @"60130F87-05D3-4D77-B852-E65898B33A18";
@@ -209,7 +283,15 @@ static int readConfig(MarbleCellConfig &c) {
 }
 
 static void reportConfig(MarbleCellReport &r) {
-    if (sysctlbyname(MARBLE_NET_REPORT, nullptr, nullptr, &r, sizeof r)) {
+    static bool legacySize = false;
+    const size_t bytes = legacySize ? (MARBLE_NET_REPORT_BASE_WORDS * sizeof(int32_t)) : sizeof(r);
+    if (sysctlbyname(MARBLE_NET_REPORT, nullptr, nullptr, &r, bytes)) {
+        if (!legacySize && errno == EINVAL) {
+            legacySize = true;
+            if (!sysctlbyname(MARBLE_NET_REPORT, nullptr, nullptr, &r,
+                              MARBLE_NET_REPORT_BASE_WORDS * sizeof(int32_t)))
+                return;
+        }
         static bool seen = false;
         if (!seen) { fprintf(stderr, "cellular report error %d\n", errno); seen = true; }
     }
@@ -314,6 +396,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--subscriptions")) return radioReport(false, true);
     if (argc == 2 && !strcmp(argv[1], "--radio-status")) return radioReport(true);
     if (argc != 1 || geteuid() != 0) return 1;
+    MarbleCellReport r = {};
+    r.version = MARBLE_NET_VERSION;
     {
         char chosenHex[97];
         uint32_t boardId = QCOM_BBFW_DEFAULT_BOARD_ID;
@@ -339,27 +423,29 @@ int main(int argc, char **argv) {
             "/private/var/ngpu/bbfw",
             "/private/var/ngpu/preboot",
             &bbfw);
+        r.bbfw_reported = 1;
+        r.bbfw_rc = src;
+        r.bbfw_total = int32_t(bbfw.total_entries);
+        r.bbfw_present = int32_t(bbfw.already_present);
+        r.bbfw_extracted = int32_t(bbfw.extracted);
+        r.bbfw_ticket = bbfw.apticket_staged;
+        r.bbfw_chosen = haveManifest ? 1 : 0;
+        r.bbfw_active_written = bbfw.active_written;
+        reportConfig(r);
         {
             char msg[256];
-            const int n = snprintf(msg, sizeof(msg),
-                "[qcom-cellular] preboot bbfw rc=%d total=%u present=%u extracted=%u ticket=%d chosen=%d ecid=%#llx\n",
-                src, bbfw.total_entries, bbfw.already_present, bbfw.extracted, bbfw.apticket_staged,
+            snprintf(msg, sizeof(msg),
+                "[qcom-cellular] preboot bbfw rc=%d total=%u present=%u extracted=%u ticket=%d(wr=%d) active=%d(wr=%d) chosen=%d ecid=%#llx\n",
+                src, bbfw.total_entries, bbfw.already_present, bbfw.extracted,
+                bbfw.apticket_staged, bbfw.apticket_written,
+                bbfw.active_staged, bbfw.active_written,
                 haveManifest ? 1 : 0, (unsigned long long)ecid);
-            if (n > 0) {
-                fprintf(stderr, "%s", msg);
-                const int cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
-                if (cfd >= 0) {
-                    (void)write(cfd, msg, (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1u);
-                    close(cfd);
-                }
-            }
+            logLine(msg);
         }
-        if (src == 0 && bbfw.extracted > 0u) {
+        if (bbfw.extracted > 0u || bbfw.apticket_written || bbfw.active_written) {
             restartCommCenterIfRunning();
         }
     }
-    MarbleCellReport r = {};
-    r.version = MARBLE_NET_VERSION;
     Store s = nullptr;
     NSDictionary *values = nil;
     int retry = 0;

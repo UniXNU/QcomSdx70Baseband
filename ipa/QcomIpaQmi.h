@@ -14,6 +14,8 @@
 extern "C" {
 #endif
 
+#define QCOM_IPA_V55_INIT_REQ_LEN 193u
+
 static inline size_t qcom_ipa_v55_init_request(uint8_t *out, size_t room, uint16_t txn,
                                                uint32_t flavor, uint32_t shared,
                                                uint32_t platform, uint32_t q6_bytes,
@@ -38,6 +40,9 @@ static inline size_t qcom_ipa_v55_init_request(uint8_t *out, size_t room, uint16
     ci_tlv_u32(&b, 0x15, QCOM_IPA_SRAM_V6_FILTER);
     ci_tlv_pair(&b, 0x16, QCOM_IPA_SRAM_MODEM, QCOM_IPA_SRAM_MODEM_SZ);
     ci_tlv_u32(&b, 0x17, QCOM_IPA_V55_EP_WAN_RX);
+    /* TLV 0x18 (is_ssr_bootup / skip_uc_load, u8): 0 on initial cold boot (verified in
+     * Linux ipa_qmi_msg.c and SM8550 dataipa ipa_qmi_service_v01.c). */
+    ci_tlv_u8(&b, 0x18, 0u);
     ci_tlv_pair(&b, 0x19, QCOM_IPA_SRAM_MODEM_PROC_CTX,
                 QCOM_IPA_SRAM_MODEM_PROC_CTX + QCOM_IPA_SRAM_MODEM_PROC_CTX_SZ - 1u);
     ci_tlv_pair(&b, 0x1b, QCOM_IPA_SRAM_V4_ROUTE_HASHED, route_end);
@@ -46,11 +51,14 @@ static inline size_t qcom_ipa_v55_init_request(uint8_t *out, size_t room, uint16
     ci_tlv_u32(&b, 0x1e, QCOM_IPA_SRAM_V6_FILTER_HASHED);
     ci_tlv_u32(&b, 0x1f, QCOM_IPA_SRAM_STATS_QUOTA_MODEM);
     ci_tlv_u32(&b, 0x20, QCOM_IPA_SRAM_STATS_QUOTA_SZ);
-    ci_tlv_u32(&b, 0x21, QCOM_IPA_SRAM_PDN_CONFIG + QCOM_IPA_SRAM_PDN_CONFIG_SZ);
-    ci_tlv_u32(&b, 0x22, 0x18u);
+    /* SM8550 IPA v5.5 IPA_MEM_STATS_DROP: offset 0x3870, size 0x20 (Linux ipa_data-v5.5.c). */
+    ci_tlv_u32(&b, 0x21, QCOM_IPA_SRAM_STATS_DROP);
+    ci_tlv_u32(&b, 0x22, QCOM_IPA_SRAM_STATS_DROP_SZ);
+    /* SM8550 IPA v5.5 Q6 FnR stats inside IPA_MEM_STATS_FILTER_ROUTE (0x2cd0, 0x0ba0):
+     * Q6 owns indices 128..179 (52 * 16 = 0x340 B). */
     ci_u8(&b, 0x23); ci_u16(&b, 10);
-    ci_u32(&b, QCOM_IPA_SRAM_STATS_FR); ci_u32(&b, 52u * 16u);
-    ci_u8(&b, 128u); ci_u8(&b, 179u);
+    ci_u32(&b, QCOM_IPA_SRAM_STATS_FR); ci_u32(&b, QCOM_IPA_V55_Q6_FNR_STATS_SIZE);
+    ci_u8(&b, QCOM_IPA_V55_Q6_FNR_START_IDX); ci_u8(&b, QCOM_IPA_V55_Q6_FNR_END_IDX);
     ci_tlv_pair(&b, 0x24, 0u, q6_bytes);
     /* Peripheral statistics occupy the first 2 KiB of SMEM item 497. */
     ci_tlv_pair(&b, 0x25, q6_pa, 2048u);

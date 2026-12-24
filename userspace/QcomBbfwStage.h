@@ -36,6 +36,9 @@ struct qcom_bbfw_stage_result {
     unsigned extracted;
     unsigned failed;
     int apticket_staged;
+    int apticket_written;
+    int active_staged;
+    int active_written;
 };
 
 static inline uint16_t qcom_bbfw_le16(const uint8_t *p)
@@ -610,7 +613,24 @@ static inline int qcom_bbfw_find_in_dir(const char *dir, const char *model,
     return found;
 }
 
-/* Stage <update_dir>/<MavNN>*.Release.bbfw and apticket into <preboot_root>/<MANIFEST_HEX>/...
+/* Atomically write <preboot_root>/active containing the 96-byte uppercase hex boot-manifest-hash. */
+static inline int qcom_bbfw_stage_active(const char *preboot_root, const char hash_hex[97],
+                                         int *written_out)
+{
+    if (written_out) *written_out = 0;
+    if (!preboot_root || !preboot_root[0] || !hash_hex) return -EINVAL;
+    char active_path[540];
+    int an = snprintf(active_path, sizeof(active_path), "%s/active", preboot_root);
+    if (an <= 0 || (size_t)an >= sizeof(active_path)) return -ENAMETOOLONG;
+    int rc = qcom_bbfw_mkdir_p(preboot_root, 0755);
+    if (rc != 0) return rc;
+    int wrc = qcom_bbfw_write_bytes_atomic(active_path, (const uint8_t *)hash_hex, 96u);
+    if (wrc < 0) return wrc;
+    if (written_out) *written_out = (wrc > 0) ? 1 : 0;
+    return 0;
+}
+
+/* Stage <update_dir>/<MavNN>*.Release.bbfw, apticket, and active pointer into <preboot_root>/<MANIFEST_HEX>/...
  * Supports optional live manifest hex (96 uppercase hex chars from IODeviceTree:/chosen)
  * and optional synthesized IM4M bytes (falling back to manifest_hex_path / apticket_src).
  * Stages into .<model>.staging and atomically renames to <model> on first boot so
@@ -643,7 +663,7 @@ static inline int qcom_bbfw_stage_preboot_ex(const char *manifest_hex_override,
     }
 
     /* Stage apticket.der BEFORE publishing Baseband/<model> (and even if .bbfw is missing). */
-    int ticket_ok = 0;
+    int ticket_ok = 0, ticket_written = 0;
     {
         char cache_dir[512], ticket_dst[540];
         int cn = snprintf(cache_dir, sizeof(cache_dir), "%s/%s/System/Library/Caches", preboot_root, hash_hex);
@@ -656,11 +676,13 @@ static inline int qcom_bbfw_stage_preboot_ex(const char *manifest_hex_override,
                 } else if (apticket_src && apticket_src[0]) {
                     trc = qcom_bbfw_copy_file_atomic(apticket_src, ticket_dst);
                 }
-                if (trc >= 0) ticket_ok = 1;
+                if (trc >= 0) {
+                    ticket_ok = 1;
+                    ticket_written = (trc > 0) ? 1 : 0;
+                }
             }
         }
     }
-    if (res) res->apticket_staged = ticket_ok;
 
     static const char *const kModels[3] = { "Mav25", "Mav24", "Mav23" };
     const char *dirs[5] = {
@@ -686,7 +708,17 @@ static inline int qcom_bbfw_stage_preboot_ex(const char *manifest_hex_override,
             }
         }
     }
-    if (!model) return -ENOENT;
+    if (!model) {
+        int active_written = 0;
+        const int active_ok = (qcom_bbfw_stage_active(preboot_root, hash_hex, &active_written) == 0) ? 1 : 0;
+        if (res) {
+            res->apticket_staged = ticket_ok;
+            res->apticket_written = ticket_written;
+            res->active_staged = active_ok;
+            res->active_written = active_written;
+        }
+        return -ENOENT;
+    }
 
     char base_dir[512], fw_dir[540], stage_dir[560];
     int bn = snprintf(base_dir, sizeof(base_dir), "%s/%s/usr/local/standalone/firmware/Baseband",
@@ -695,8 +727,13 @@ static inline int qcom_bbfw_stage_preboot_ex(const char *manifest_hex_override,
     int sn = snprintf(stage_dir, sizeof(stage_dir), "%s/.%s.staging", base_dir, model);
     if (bn <= 0 || (size_t)bn >= sizeof(base_dir) ||
         fn <= 0 || (size_t)fn >= sizeof(fw_dir) ||
-        sn <= 0 || (size_t)sn >= sizeof(stage_dir))
+        sn <= 0 || (size_t)sn >= sizeof(stage_dir)) {
+        if (res) {
+            res->apticket_staged = ticket_ok;
+            res->apticket_written = ticket_written;
+        }
         return -ENAMETOOLONG;
+    }
 
     struct stat fst;
     if (lstat(fw_dir, &fst) == 0 && S_ISDIR(fst.st_mode)) {
@@ -709,7 +746,16 @@ static inline int qcom_bbfw_stage_preboot_ex(const char *manifest_hex_override,
             if (rename(stage_dir, fw_dir) != 0) rc = -errno;
         }
     }
-    if (res) res->apticket_staged = ticket_ok;
+
+    /* Publish <preboot_root>/active atomically AFTER <model> is in place. */
+    int active_written = 0;
+    const int active_ok = (qcom_bbfw_stage_active(preboot_root, hash_hex, &active_written) == 0) ? 1 : 0;
+    if (res) {
+        res->apticket_staged = ticket_ok;
+        res->apticket_written = ticket_written;
+        res->active_staged = active_ok;
+        res->active_written = active_written;
+    }
     return rc;
 }
 
