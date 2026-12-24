@@ -541,6 +541,25 @@ static void test_bootstage_and_radio_peers(void)
     CHECK(QCOM_BASEBAND_MODEM_TX_ENDPOINT == 24u);
     CHECK(sizeof(struct MarbleCellReport) == MARBLE_NET_REPORT_TOTAL_WORDS * sizeof(int32_t));
     CHECK(MARBLE_NET_REPORT_BASE_WORDS == 32u && MARBLE_NET_REPORT_TOTAL_WORDS == 40u);
+    /* Embedded-IPA SDX70 legitimately reports dl_bytes=63 with ul_bytes=2048 on single-datagram QMAP */
+    {
+        QmDataFormat fmt;
+        memset(&fmt, 0, sizeof(fmt));
+        fmt.present = 0x1efu;
+        fmt.link = CBD_LLP_RAW_IP;
+        fmt.ul = CBD_DAP_QMAP;
+        fmt.dl = CBD_DAP_QMAP;
+        fmt.dl_count = 1u;
+        fmt.dl_bytes = 63u;
+        fmt.ul_count = 1u;
+        fmt.ul_bytes = 2048u;
+        CHECK(marble_wda_rx_limits(&fmt) == 1);
+        fmt.dl_bytes = 0u;
+        CHECK(marble_wda_rx_limits(&fmt) == 0);
+        fmt.dl_bytes = 63u;
+        fmt.ul_bytes = 1500u;
+        CHECK(marble_wda_rx_limits(&fmt) == 0);
+    }
     /* Defer DPM/WDA while IPA INIT_DRIVER is in flight (stages 1..4) */
     CHECK(xigua_baseband_data_ipa_action(1u, 3, 0u, 0u, 0u, 0u) == 0u);
     CHECK(xigua_baseband_data_ipa_action(1u, 4, 0u, 0u, 0u, 0u) == 0u);

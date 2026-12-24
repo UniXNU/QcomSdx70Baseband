@@ -11,7 +11,10 @@ volatile uint32_t native_xigua_control[20];
 }
 static int bb_xigua_apply_bootstage(void *service, unsigned stage)
 {
-  return service && static_cast<IOService *>(service)->setProperty("bootstage", uint64_t(stage), 32) ? 1 : 0;
+  if (!service) return 0;
+  auto *s = static_cast<IOService *>(service);
+  s->setProperty("BasebandInReset", stage == 0u ? kOSBooleanTrue : kOSBooleanFalse);
+  return s->setProperty("bootstage", uint64_t(stage), 32) ? 1 : 0;
 }
 static bool bb_xigua_register_control(unsigned slot, IOService *service)
 {
