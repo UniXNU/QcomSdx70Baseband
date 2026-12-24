@@ -1231,6 +1231,19 @@ public:
     if (!IOService::start(provider)) return false;
     return bb_xigua_register_control(XIGUA_CTRL_ACIPC, this);
   }
+  bool matchPropertyTable(OSDictionary *table, SInt32 *score) override
+  {
+    return IOService::matchPropertyTable(table, score) && matchVariant(table);
+  }
+  bool matchPropertyTable(OSDictionary *table) override
+  {
+    return IOService::matchPropertyTable(table) && matchVariant(table);
+  }
+  bool matchVariant(OSDictionary *table) const
+  {
+    OSString *wanted = table ? OSDynamicCast(OSString, table->getObject("ACIPCControlVariant")) : nullptr;
+    return !wanted || wanted->isEqualTo("cellular");
+  }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
     static uint32_t seen;
@@ -1349,6 +1362,9 @@ class AppleBaseband : public IOService {
 public:
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
+    static uint32_t seen;
+    if (!__atomic_exchange_n(&seen, 1, __ATOMIC_RELAXED))
+      printf("COACHZ baseband: first user client on AppleBaseband\n");
     return bb_open<AppleBasebandUserClient>(this, t, s, type, p, out);
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, IOUserClient **out) override { return newUserClient(t, s, type, nullptr, out); }
@@ -1403,6 +1419,9 @@ class AppleIPAppender : public IOService {
 public:
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
+    static uint32_t seen;
+    if (!__atomic_exchange_n(&seen, 1, __ATOMIC_RELAXED))
+      printf("COACHZ baseband: first user client on AppleIPAppender\n");
     return bb_open<AppleIPAppenderUserClient>(this, t, s, type, p, out);
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, IOUserClient **out) override { return newUserClient(t, s, type, nullptr, out); }

@@ -2090,14 +2090,17 @@ static void ipaInitReply(uint32_t src_node, uint32_t src_port, const uint8_t *bo
 
 static void onQrtrServer(void *, uint32_t svc, uint32_t inst, uint32_t node, uint32_t port)
 {
-    if (gRemoteNode == QCOM_QRTR_NODE_BROADCAST && node && node != kLocalNode)
+    if (gRemoteNode == QCOM_QRTR_NODE_BROADCAST &&
+        node != QCOM_QRTR_NODE_BROADCAST && node != kLocalNode)
         gRemoteNode = node;
 
     /* Populate radioPeers[0..3]: 0=DMS(2), 1=UIM(11), 2=NAS(3), 3=WDS(1) */
-    if (inst == 1u && node == gRemoteNode && port) {
+    if ((inst & 0xffu) == 1u && node == gRemoteNode && port) {
         for (unsigned i = 0; i < 4u; ++i) {
             RadioPeer &peer = radioPeers[i];
-            if (marble_radio_queries[i].service == svc && (peer.node != node || peer.port != port)) {
+            if (marble_radio_queries[i].service == svc &&
+                (!peer.port || (inst >> 8) == 0u) &&
+                (peer.node != node || peer.port != port)) {
                 if (i == 1u) msReset();
                 peer = { node, port, peer.txn, false };
             }
@@ -2461,6 +2464,10 @@ static void mpssWorkerMain(void *, wait_result_t)
         if (__atomic_load_n(&gGlinkUp, __ATOMIC_ACQUIRE)) {
             if (!gQrtr.hello_sent) sendInitialQrtrHello();
             if (gQrtr.hello_reply_owed) (void)qrtr_flush_hello_reply(&gQrtr);
+            if (gQrtr.remote_node_known && gRemoteNode == QCOM_QRTR_NODE_BROADCAST &&
+                gQrtr.remote_node != kLocalNode && gQrtr.remote_node != QCOM_QRTR_NODE_BROADCAST) {
+                gRemoteNode = gQrtr.remote_node;
+            }
             if (gQrtr.hello_sent && gQrtr.hello_received && gQrtr.hellos != gAnnouncedHellos) {
                 const uint32_t dst = gQrtr.remote_node_known ? gQrtr.remote_node : QCOM_QRTR_NODE_BROADCAST;
                 onQrtrLookup(nullptr, 0u, 0u, dst);

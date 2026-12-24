@@ -529,6 +529,24 @@ static void test_bootstage_and_radio_peers(void)
     qrtr_receive(&q, pkt, sizeof(pkt));
     CHECK(rctx.del_count == 1u && rctx.peer_port[3] == 0u && rctx.dcm_ready == 0u);
 
+    /* SM8550 MPSS QRTR node == 0 regression test: local_node=1, remote node=0 must be accepted */
+    struct qrtr_state q0;
+    struct FakeRadioTestCtx rctx0;
+    memset(&rctx0, 0, sizeof(rctx0));
+    qrtr_init(&q0, QRTR_LOCAL_NODE, NULL, fake_qrtr_new_server, &rctx0);
+    qrtr_set_del_server_handler(&q0, fake_qrtr_del_server);
+    rctx0.dcm_announced = 1u;
+    for (unsigned i = 0; i < 4u; ++i) {
+        build_qrtr_ctrl_pkt(pkt, QRTR_TYPE_NEW_SERVER, svcs[i], 1u, 0u, ports[i]);
+        qrtr_receive(&q0, pkt, sizeof(pkt));
+        CHECK(q0.remote_node_known == 1 && q0.remote_node == 0u);
+        CHECK(rctx0.peer_node[i] == 0u && rctx0.peer_port[i] == ports[i]);
+    }
+    CHECK(rctx0.dcm_ready == 1u);
+    build_qrtr_ctrl_pkt(pkt, QRTR_TYPE_DEL_SERVER, 1u, 1u, 0u, 103u);
+    qrtr_receive(&q0, pkt, sizeof(pkt));
+    CHECK(rctx0.del_count == 1u && rctx0.peer_port[3] == 0u && rctx0.dcm_ready == 0u);
+
     if (!failures) printf("PASS Multi-Service Bootstage Sync (0<->3) & QRTR radioPeers / IMS DCM Gate\n");
 }
 

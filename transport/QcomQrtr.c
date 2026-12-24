@@ -516,7 +516,7 @@ void qrtr_receive(struct qrtr_state *q, const void *data, uint32_t length)
         const uint32_t instance = rd32(body + 8);
         const uint32_t node = rd32(body + 12);
         const uint32_t port = rd32(body + 16);
-        if (node) {
+        if (node != q->local_node && node != QRTR_NODE_BCAST) {
             q->remote_node = node;
             q->remote_node_known = 1;
         }

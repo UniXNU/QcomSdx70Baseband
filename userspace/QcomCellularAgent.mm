@@ -336,16 +336,26 @@ int main(int argc, char **argv) {
             im4mLen ? im4mBuf : nullptr,
             im4mLen,
             QCOM_BBFW_APTICKET_PATH,
-            "/usr/standalone/update",
+            "/private/var/ngpu/bbfw",
             "/private/var/ngpu/preboot",
             &bbfw);
-        if (src == 0 && (bbfw.extracted > 0u || bbfw.already_present > 0u)) {
-            fprintf(stderr, "[qcom-cellular] preboot bbfw staged: total=%u present=%u extracted=%u ticket=%d chosen=%d ecid=%#llx\n",
-                    bbfw.total_entries, bbfw.already_present, bbfw.extracted, bbfw.apticket_staged,
-                    haveManifest ? 1 : 0, (unsigned long long)ecid);
-            if (bbfw.extracted > 0u) {
-                restartCommCenterIfRunning();
+        {
+            char msg[256];
+            const int n = snprintf(msg, sizeof(msg),
+                "[qcom-cellular] preboot bbfw rc=%d total=%u present=%u extracted=%u ticket=%d chosen=%d ecid=%#llx\n",
+                src, bbfw.total_entries, bbfw.already_present, bbfw.extracted, bbfw.apticket_staged,
+                haveManifest ? 1 : 0, (unsigned long long)ecid);
+            if (n > 0) {
+                fprintf(stderr, "%s", msg);
+                const int cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+                if (cfd >= 0) {
+                    (void)write(cfd, msg, (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1u);
+                    close(cfd);
+                }
             }
+        }
+        if (src == 0 && bbfw.extracted > 0u) {
+            restartCommCenterIfRunning();
         }
     }
     MarbleCellReport r = {};
