@@ -699,12 +699,15 @@ static inline int qcom_bbfw_stage_preboot_ex(const char *manifest_hex_override,
     }
 
     static const char *const kModels[3] = { "Mav25", "Mav24", "Mav23" };
+    /* Prefer stock OS standalone baseband archives over /private/var/ngpu/bbfw so a
+     * stale or slim staged zip never shadows the complete 27-entry OS Mav25.Release.bbfw
+     * required by libBBUpdaterDynamic (BBUEUR25UpdateSource::checkImagesForBootup). */
     const char *dirs[5] = {
         update_dir,
-        "/private/var/ngpu/bbfw",
         "/usr/standalone/update",
         "/usr/standalone/update/Baseband",
         "/usr/local/standalone/firmware/Baseband",
+        "/private/var/ngpu/bbfw",
     };
     char zip_path[512];
     const char *model = NULL;

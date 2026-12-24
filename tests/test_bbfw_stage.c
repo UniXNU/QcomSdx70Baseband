@@ -260,6 +260,70 @@ int main(void)
     assert(stat(leaf_dir, &st) == 0 && S_ISDIR(st.st_mode));
     assert(chmod(ro_parent, 0755) == 0);
 
+    /* Incremental repair test: simulate upgrading from a 2-entry slim archive to a
+     * 4-entry full archive (adding qdsp6sw.mbn + 0-byte Options.plist) on persistent userdata.
+     * Existing 2 entries must be skipped via lstat fast path while the 2 missing entries extract. */
+    {
+        char full_dir[256], full_zip[256];
+        snprintf(full_dir, sizeof(full_dir), "%s/full_update", root);
+        assert(qcom_bbfw_mkdir_p(full_dir, 0755) == 0);
+        const char *fnames[4] = { "Info.plist", "sequencer_ram.elf", "qdsp6sw.mbn", "Options.plist" };
+        const uint8_t f0[] = "<plist><dict><key>ChipId</key><string>0x001F30E1</string></dict></plist>";
+        const uint8_t f1[] = "\x7f""ELF\x02\x01\x01\x00test-deflated-mav25-image-payload-repeat-repeat-repeat-repeat";
+        const uint8_t f2[] = "QDSP6SW-MAV25-MODEM-PAYLOAD-0123456789abcdef0123456789abcdef";
+        const uint8_t f3[] = "";
+        const uint8_t *fraws[4] = { f0, f1, f2, f3 };
+        const size_t flens[4] = { sizeof(f0) - 1, sizeof(f1) - 1, sizeof(f2) - 1, 0u };
+        const uint16_t fmethods[4] = { 0u, 8u, 8u, 0u };
+        uint32_t foffs[4], fclens[4], fcrcs[4];
+        size_t fat = 0;
+        for (unsigned i = 0; i < 4u; ++i) {
+            fat = append_zip_entry(zip_buf, fat, fnames[i], fraws[i], flens[i], fmethods[i],
+                                   &foffs[i], &fclens[i], &fcrcs[i]);
+        }
+        const uint32_t fcd_off = (uint32_t)fat;
+        for (unsigned i = 0; i < 4u; ++i) {
+            const uint16_t fn_len = (uint16_t)strlen(fnames[i]);
+            memset(zip_buf + fat, 0, 46);
+            put32(zip_buf + fat + 0, 0x02014b50u);
+            put16(zip_buf + fat + 4, 20u);
+            put16(zip_buf + fat + 6, 20u);
+            put16(zip_buf + fat + 10, fmethods[i]);
+            put32(zip_buf + fat + 16, fcrcs[i]);
+            put32(zip_buf + fat + 20, fclens[i]);
+            put32(zip_buf + fat + 24, (uint32_t)flens[i]);
+            put16(zip_buf + fat + 28, fn_len);
+            put32(zip_buf + fat + 42, foffs[i]);
+            memcpy(zip_buf + fat + 46, fnames[i], fn_len);
+            fat += 46 + fn_len;
+        }
+        const uint32_t fcd_size = (uint32_t)fat - fcd_off;
+        memset(zip_buf + fat, 0, 22);
+        put32(zip_buf + fat + 0, 0x06054b50u);
+        put16(zip_buf + fat + 8, 4u);
+        put16(zip_buf + fat + 10, 4u);
+        put32(zip_buf + fat + 12, fcd_size);
+        put32(zip_buf + fat + 16, fcd_off);
+        fat += 22;
+
+        snprintf(full_zip, sizeof(full_zip), "%s/Mav25.Release.bbfw", full_dir);
+        write_file_bytes(full_zip, zip_buf, fat);
+
+        assert(qcom_bbfw_stage_preboot_ex(hex_upper, "/nonexistent/manifest.hex",
+                                          im4m_b, im4m_b_len, NULL,
+                                          full_dir, preboot_root, &res) == 0);
+        assert(res.total_entries == 4u);
+        assert(res.already_present == 2u);
+        assert(res.extracted == 2u);
+        assert(res.failed == 0u);
+        snprintf(check_path, sizeof(check_path), "%s/%s/usr/local/standalone/firmware/Baseband/Mav25/qdsp6sw.mbn",
+                 preboot_root, hex_upper);
+        assert(stat(check_path, &st) == 0 && (size_t)st.st_size == flens[2]);
+        snprintf(check_path, sizeof(check_path), "%s/%s/usr/local/standalone/firmware/Baseband/Mav25/Options.plist",
+                 preboot_root, hex_upper);
+        assert(stat(check_path, &st) == 0 && st.st_size == 0);
+    }
+
     /* Non-directory prefix must still fail cleanly with -ENOTDIR */
     char file_prefix[256], bad_under_file[256];
     snprintf(file_prefix, sizeof(file_prefix), "%s/not_a_dir", root);
@@ -267,6 +331,6 @@ int main(void)
     write_file_bytes(file_prefix, "x", 1u);
     assert(qcom_bbfw_mkdir_p(bad_under_file, 0755) == -ENOTDIR);
 
-    printf("PASS QcomBbfwStage (STORED + DEFLATE + atomic rename + IM4M DER + RO-parent mkdir_p + traversal guard + CRC32 + Boot #2 fast-path)\n");
+    printf("PASS QcomBbfwStage (STORED + DEFLATE + atomic rename + IM4M DER + RO-parent mkdir_p + traversal guard + CRC32 + incremental repair + 0-byte + Boot #2 fast-path)\n");
     return 0;
 }
