@@ -126,6 +126,13 @@ void qcom_sdx70_baseband_static_init(void);
  * [12] qrtr_servers, [13] ipa_init, [14] gsi_status, [15] bb_published. */
 extern volatile int32_t native_sdx70_boot_stats[16];
 
+/* MPSS power/proxy-vote & interrupt-driven worker telemetry:
+ * [0] proxy_votes_held, [1] proxy_handover_released (cx_unvoted),
+ * [2] proxy_assert_count, [3] proxy_release_count,
+ * [4] worker_irq_wakes, [5] worker_timeout_wakes,
+ * [6] worker_last_timeout_ms, [7] proxy_last_rsc_ok. */
+extern volatile int32_t native_sdx70_power_stats[8];
+
 /* Preboot BBFW staging telemetry reported by userspace cellular agent:
  * [0] reported, [1] rc, [2] total, [3] present, [4] extracted,
  * [5] ticket, [6] chosen, [7] active_written. */
@@ -166,5 +173,6 @@ static inline uint32_t qcom_sdx70_vsid_for_sub(unsigned sub)
 #include "../ipa/QcomIpaV55.h"
 #include "../ipa/QcomIpaSmmu.h"
 #include "../ipa/QcomIpaQmi.h"
+#include "../transport/QcomSdx70Power.h"
 
 #endif /* QCOM_SDX70_BASEBAND_H */

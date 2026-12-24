@@ -30,6 +30,7 @@
 #include "QcomSdx70Pas.h"
 #include "QcomSdx70Assign.h"
 #include "QcomSdx70LowMeta.h"
+#include "QcomSdx70Power.h"
 #include "QcomMdt.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
@@ -120,6 +121,7 @@ volatile int32_t native_radio_online[3] = { 1 };
 volatile int32_t native_radio_attempts[8];
 volatile uint64_t marble_system_sleep[24];
 volatile int32_t native_sdx70_boot_stats[16];
+volatile int32_t native_sdx70_power_stats[8];
 
 /* IPA v5.5 + GSI 3.0 + SMMU 4K diagnostic telemetry */
 volatile int32_t native_ipa_domain[12];
@@ -167,8 +169,11 @@ constexpr uint32_t kGlinkTxItem     = 479u;
 constexpr uint32_t kGlinkRxItem     = 480u;
 constexpr uint32_t kSmp2pInItem     = 0x1b3u;
 constexpr uint32_t kSmp2pOutItem    = 0x1acu;
-constexpr uint32_t kSmp2pFatal      = 1u << 0;
-constexpr uint32_t kSmp2pReady      = 1u << 1;
+constexpr uint32_t kSmp2pFatal      = QCOM_SDX70_SMP2P_FATAL;
+constexpr uint32_t kSmp2pReady      = QCOM_SDX70_SMP2P_READY;
+constexpr uint32_t kSmp2pHandover   = QCOM_SDX70_SMP2P_HANDOVER;
+static_assert(kSmp2pFatal == (1u << 0) && kSmp2pReady == (1u << 1) && kSmp2pHandover == (1u << 2),
+              "SMP2P slave-kernel bits must match Linux qcom_q6v5.c");
 constexpr const char *kModemLoadMsg = "{class: image, res: load_state, name: modem, val: on}";
 
 enum BootStage : int32_t {
@@ -282,7 +287,7 @@ static bool xiguaOwner = true, xiguaAdmitted = false;
 static uint64_t xiguaEpoch = 1;
 static uint32_t gRemoteNode = QCOM_QRTR_NODE_BROADCAST;
 static uint32_t gSlave = 0;
-static uint32_t gWakeFlags = 0;
+static volatile uint32_t gWakeFlags = 0;
 static uint32_t ipaSubscriber = 0;
 static uint32_t ipaFaultIntid = 0;
 static uint16_t gIpaInitTxn = 1u;
@@ -296,6 +301,9 @@ static bool gIpaFwLoaded = false;
 static unsigned radioSeconds = 0;
 
 static MmioWindow gSmemW, gMutexW, gIpccW, gRscW, gQmpW, gLowMetaW, ipaConfig, ipaGsi, ipaSmmu;
+static QcomRscLayout gRscLayout;
+static bool gRscLayoutValid;
+static QcomSdx70ProxyVotes gProxyVotes;
 static QcomSmp2p gSmp2p;
 static QcomQmp gQmp;
 static QcomGlink gGlink;
@@ -345,7 +353,42 @@ static volatile bool gVoiceOccupied;
 
 static void wake(uint32_t bits)
 {
-    __atomic_fetch_or(&gWakeFlags, bits, __ATOMIC_RELEASE);
+    if (!bits) return;
+    __atomic_fetch_or(&gWakeFlags, bits, __ATOMIC_SEQ_CST);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gWakeFlags)));
+}
+
+static int workerAssertWait(void *, uint32_t timeoutMs)
+{
+    const wait_result_t wr = assert_wait_timeout(
+        reinterpret_cast<event_t>(const_cast<uint32_t *>(&gWakeFlags)),
+        THREAD_UNINT, timeoutMs, kMillisecondScale);
+    return wr == THREAD_WAITING ? 1 : 0;
+}
+
+static void workerClearWait(void *)
+{
+    (void)clear_wait(current_thread(), THREAD_AWAKENED);
+}
+
+static int workerBlock(void *)
+{
+    return thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED ? 1 : 0;
+}
+
+static uint32_t waitForWake(uint32_t timeoutMs)
+{
+    const QcomSdx70WaitOps ops = {
+        nullptr, workerAssertWait, workerClearWait, workerBlock
+    };
+    uint32_t flags = 0;
+    native_sdx70_power_stats[6] = int32_t(timeoutMs);
+    const int woken = qcom_sdx70_wait_for_wake(&gWakeFlags, timeoutMs, &ops, &flags);
+    if (woken)
+        native_sdx70_power_stats[4] = native_sdx70_power_stats[4] + 1;
+    else
+        native_sdx70_power_stats[5] = native_sdx70_power_stats[5] + 1;
+    return flags;
 }
 
 static void ipccRingGlink(void *)
@@ -487,8 +530,10 @@ static int assignRegion(uint64_t mem_addr, uint64_t mem_size,
 }
 
 static bool sendRscActive(const QcomRscLayout *layout, const uint32_t *addrs,
-                          const uint32_t *vals, unsigned count)
+                          const uint32_t *vals, unsigned count,
+                          bool *issued = nullptr)
 {
+    if (issued) *issued = false;
     QcomRpmhWrite writes[16];
     const unsigned n = qcom_rpmh_active_request(layout, kRscTcsIndex, addrs, vals, count, writes, 16u);
     if (!n) return false;
@@ -504,6 +549,7 @@ static bool sendRscActive(const QcomRscLayout *layout, const uint32_t *addrs,
         IODelay(10);
     for (unsigned i = 0; i < n; ++i)
         wr(gRscW, QCOM_SDX70_RSC_TCS_OFFSET + writes[i].offset, writes[i].value);
+    if (issued) *issued = true;
     const uint32_t cmdStatusOff = layout->cmd_data + 4u;
     const uint64_t deadline = mft_ms64() + 100ull;
     bool done = false;
@@ -531,34 +577,79 @@ static bool sendRscActive(const QcomRscLayout *layout, const uint32_t *addrs,
     return done;
 }
 
+static void publishProxyPowerStats(bool lastRscOk)
+{
+    native_sdx70_power_stats[0] = gProxyVotes.held ? 1 : 0;
+    native_sdx70_power_stats[1] = gProxyVotes.handed_over ? 1 : 0;
+    native_sdx70_power_stats[2] = int32_t(gProxyVotes.assert_count);
+    native_sdx70_power_stats[3] = int32_t(gProxyVotes.release_count);
+    native_sdx70_power_stats[7] = lastRscOk ? 1 : 0;
+}
+
+static bool assertModemProxyVotes()
+{
+    if (!gRscLayoutValid || !gRscW.va) return false;
+    uint32_t addrs[2] = {}, vals[2] = {};
+    unsigned count = 0;
+    if (!qcom_sdx70_proxy_prepare_assert(&gProxyVotes, addrs, vals, &count))
+        return false;
+    bool issued = false;
+    const bool ok = sendRscActive(&gRscLayout, addrs, vals, count, &issued);
+    if (issued) {
+        qcom_sdx70_proxy_commit_assert(&gProxyVotes);
+        publishProxyPowerStats(ok);
+    }
+    return ok;
+}
+
+static bool releaseModemProxyVotes(bool isHandover, const char *reason)
+{
+    if (!gRscLayoutValid || !gRscW.va) return false;
+    uint32_t addrs[2] = {}, vals[2] = {};
+    unsigned count = 0;
+    if (!qcom_sdx70_proxy_prepare_release(&gProxyVotes, addrs, vals, &count))
+        return false;
+    bool issued = false;
+    const bool ok = sendRscActive(&gRscLayout, addrs, vals, count, &issued);
+    if (issued) {
+        qcom_sdx70_proxy_commit_release(&gProxyVotes, isHandover ? 1 : 0);
+        publishProxyPowerStats(ok);
+        IOLog("[sdx70] MPSS %s: released cx.lvl & mss.lvl proxy votes\n", reason);
+    }
+    return ok;
+}
+
 static int voteModemRailsAndIpa()
 {
     MmioWindow cmdDbW = {};
     if (!mapWindow(cmdDbW, QCOM_SDX70_CMD_DB_BASE, QCOM_SDX70_CMD_DB_SIZE, kIOMapWriteCombineCache))
         return -ENOMEM;
     auto *copy = static_cast<uint8_t *>(IOMallocData(QCOM_SDX70_CMD_DB_SIZE));
-    if (!copy) return -ENOMEM;
+    if (!copy) {
+        if (cmdDbW.map) cmdDbW.map->release();
+        return -ENOMEM;
+    }
     for (uint32_t i = 0; i < QCOM_SDX70_CMD_DB_SIZE; i += 4u) {
         const uint32_t v = rd(cmdDbW, i);
         memcpy(copy + i, &v, 4u);
     }
     const uint32_t drv_id = qcom_sdx70_rsc_drv_id(rd(gRscW, 0));
-    const QcomRscLayout layout = qcom_rsc_layout(drv_id);
+    gRscLayout = qcom_rsc_layout(drv_id);
+    gRscLayoutValid = true;
 
     QcomRpmhResource cx = {}, mss = {}, cn0 = {}, mc0 = {}, ip0 = {};
     int rc = 0;
     if (qcom_cmd_db_find(copy, QCOM_SDX70_CMD_DB_SIZE, "cx.lvl", &cx) || !cx.level_count) {
         rc = -ENOENT;
     } else {
-        uint32_t addrs[2] = { cx.address, 0 };
-        uint32_t vals[2]  = { cx.level_count - 1u, 0 };
-        unsigned count = 1u;
+        uint32_t mssAddr = 0, mssLevel = 0;
         if (!qcom_cmd_db_find(copy, QCOM_SDX70_CMD_DB_SIZE, "mss.lvl", &mss) && mss.level_count) {
-            addrs[1] = mss.address;
-            vals[1] = mss.level_count - 1u;
-            count = 2u;
+            mssAddr = mss.address;
+            mssLevel = mss.level_count - 1u;
         }
-        (void)sendRscActive(&layout, addrs, vals, count);
+        qcom_sdx70_proxy_configure(&gProxyVotes, cx.address, cx.level_count - 1u, mssAddr, mssLevel);
+        (void)assertModemProxyVotes();
+        if (!gProxyVotes.held) rc = -EBUSY;
     }
     if (!rc &&
         !qcom_cmd_db_find(copy, QCOM_SDX70_CMD_DB_SIZE, "CN0", &cn0) &&
@@ -566,7 +657,7 @@ static int voteModemRailsAndIpa()
         !qcom_cmd_db_find(copy, QCOM_SDX70_CMD_DB_SIZE, "IP0", &ip0)) {
         const uint32_t addrs[3] = { cn0.address, mc0.address, ip0.address };
         const uint32_t vals[3]  = { QCOM_SDX70_BCM_CN0_VOTE, QCOM_SDX70_BCM_MC0_VOTE, QCOM_SDX70_BCM_IP0_VOTE };
-        if (!sendRscActive(&layout, addrs, vals, 3u))
+        if (!sendRscActive(&gRscLayout, addrs, vals, 3u))
             IOLog("[sdx70] IPA BCM vote timed out\n");
     }
     IOFreeData(copy, QCOM_SDX70_CMD_DB_SIZE);
@@ -741,6 +832,15 @@ static void pollSmp2p()
     native_sdx70_boot_stats[10] = int32_t(val);
     if (val & kSmp2pFatal) gSlave |= kFatal;
 
+    /* Release APPS_RSC cx.lvl & mss.lvl proxy votes once MPSS asserts SMP2P handover
+     * (bit 2, matching Linux qcom_q6v5_pas.c and AdspProbe.cpp), or on fatal crash. */
+    const unsigned proxyAction = qcom_sdx70_proxy_smp2p_action(&gProxyVotes, val);
+    if (proxyAction == QCOM_SDX70_PROXY_RELEASE_HANDOVER) {
+        (void)releaseModemProxyVotes(true, "handover");
+    } else if (proxyAction == QCOM_SDX70_PROXY_RELEASE_FATAL) {
+        (void)releaseModemProxyVotes(false, "fatal");
+    }
+
     /* Answer MPSS SMP2P "ipa" clock-query (bit 0) -> outbound bit 1 (enabled) then bit 0 (valid),
      * matching Linux drivers/net/ipa/ipa_smp2p.c (sm8550.dtsi ipa_smp2p_in / ipa_smp2p_out). */
     if (gIpaSmp2pOut >= 0 &&
@@ -771,6 +871,7 @@ static int waitSmp2pReady(const QcomSmem *smem, const QcomSmemPartition *mpssPar
 {
     const uint64_t deadline = mft_ms64() + 15000ull;
     while (mft_ms64() < deadline) {
+        (void)__atomic_exchange_n(&gWakeFlags, 0u, __ATOMIC_SEQ_CST);
         if (!gSmp2p.in) {
             uint32_t in_off = 0, in_sz = 0;
             if (qcom_smem_find(smem, mpssPart, kSmp2pInItem, &in_off, &in_sz) == QcomSmemOk && in_sz)
@@ -782,7 +883,7 @@ static int waitSmp2pReady(const QcomSmem *smem, const QcomSmemPartition *mpssPar
             if (val & kSmp2pFatal) return -EIO;
             if (val & kSmp2pReady) return 0;
         }
-        IOSleep(10);
+        (void)waitForWake(10u);
     }
     return -ETIMEDOUT;
 }
@@ -913,7 +1014,7 @@ static int qrtrEmit(uint32_t type, uint32_t local, uint32_t node, uint32_t port,
     TxEntry &e = gTxQueue[(gTxHead + gTxCount) % QCOM_SDX70_TX_QUEUE_SLOTS];
     e.type = type; e.local = local; e.node = node; e.port = port; e.len = len;
     if (len && body) memcpy(e.data, body, len);
-    gTxCount++;
+    __atomic_store_n(&gTxCount, gTxCount + 1u, __ATOMIC_RELEASE);
     IOLockUnlock(gTxLock);
     wake(kEvSend);
     return 0;
@@ -2487,7 +2588,7 @@ static void flushTxQueue()
         if (rc != 0) break;
         IOLockLock(gTxLock);
         gTxHead = (gTxHead + 1u) % QCOM_SDX70_TX_QUEUE_SLOTS;
-        gTxCount--;
+        __atomic_store_n(&gTxCount, gTxCount - 1u, __ATOMIC_RELEASE);
         IOLockUnlock(gTxLock);
     }
 }
@@ -2577,6 +2678,7 @@ static void mpssWorkerMain(void *, wait_result_t)
      *    IPA fw + APPS SMMU/GSI/SRAM bring-up BEFORE DTB, QMP, MPSS). */
     const int boot_rc = coldBootMpssAndIpa(&smem, &mpssPart);
     if (boot_rc) {
+        (void)releaseModemProxyVotes(false, "boot-error");
         native_sdx70_boot_stats[1] = boot_rc;
         if (native_sdx70_boot_stats[0] > 0) native_sdx70_boot_stats[0] = -native_sdx70_boot_stats[0];
         IOLog("[sdx70] MPSS cold boot stopped at stage=%d rc=%d\n",
@@ -2589,7 +2691,10 @@ static void mpssWorkerMain(void *, wait_result_t)
     gIpcrtrIntents = static_cast<uint8_t *>(
         IOMallocData(QCOM_SDX70_IPCRTR_INTENT_SIZE * QCOM_SDX70_IPCRTR_INTENT_COUNT));
     gTxQueue = static_cast<TxEntry *>(IOMallocData(sizeof(TxEntry) * QCOM_SDX70_TX_QUEUE_SLOTS));
-    if (!gIpcrtrIntents || !gTxQueue) return;
+    if (!gIpcrtrIntents || !gTxQueue) {
+        (void)releaseModemProxyVotes(false, "oom");
+        return;
+    }
 
     (void)allocSmemItem(&smem, &mpssPart, kGlinkDescItem, 32u);
     (void)allocSmemItem(&smem, &mpssPart, kGlinkTxItem, kGlinkFifoBytes);
@@ -2619,11 +2724,17 @@ static void mpssWorkerMain(void *, wait_result_t)
     /* 6. Main unified worker loop (GLINK + QRTR + IPA WAN + IMS DCM + SIM + Radio + CommCenter) */
     uint64_t lastReportMs = mft_ms64();
     uint64_t lastUimMs = lastReportMs;
+    uint64_t wanLastActivityMs = 0;
     unsigned earlySamples = 0;
     for (;;) {
+        /* Consume wake flags before polling all sources so any IPCC IRQ, host write,
+         * or TX enqueue arriving during this turn prevents sleeping at loop end. */
+        (void)__atomic_exchange_n(&gWakeFlags, 0u, __ATOMIC_SEQ_CST);
+
         pollSmp2p();
         (void)qcom_glink_poll(&gGlink);
-        if (__atomic_load_n(&gGlinkUp, __ATOMIC_ACQUIRE)) {
+        const bool glinkUp = __atomic_load_n(&gGlinkUp, __ATOMIC_ACQUIRE) != 0u;
+        if (glinkUp) {
             if (!gQrtr.hello_sent) sendInitialQrtrHello();
             if (gQrtr.hello_reply_owed) (void)qrtr_flush_hello_reply(&gQrtr);
             if (gQrtr.remote_node_known && gRemoteNode == QCOM_QRTR_NODE_BROADCAST &&
@@ -2651,11 +2762,17 @@ static void mpssWorkerMain(void *, wait_result_t)
         notifyWanRules();
         reconcileControl();
         msPoll();
-        if (native_xigua_ims[0] && gTxCount < 24u) qcomIms::poll();
+        if (native_xigua_ims[0] && __atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE) < 24u) qcomIms::poll();
+        const uint64_t wanProgressBefore =
+            baseband.tx.produced + baseband.tx.reclaimed + baseband.rx.reclaimed;
         mwPoll();
-        if (gBasebandConfigured && !gTxCount) coachz_baseband_poll();
+        if (gBasebandConfigured && !__atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE)) coachz_baseband_poll();
+        const uint64_t wanProgressAfter =
+            baseband.tx.produced + baseband.tx.reclaimed + baseband.rx.reclaimed;
 
         const uint64_t nowMs = mft_ms64();
+        if (wanProgressAfter != wanProgressBefore) wanLastActivityMs = nowMs;
+
         const uint64_t elapsed = nowMs - lastReportMs;
         if (elapsed >= 10000ull) {
             lastUimMs = nowMs;
@@ -2674,7 +2791,33 @@ static void mpssWorkerMain(void *, wait_result_t)
             }
         }
         if (elapsed < 9000ull) mrPoll();
-        IOSleep(2);
+
+        /* Flush outbound QRTR packets queued by CommCenter / IMS / SIM / radio queries in this turn. */
+        flushTxQueue();
+
+        const uint32_t txPending = __atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE);
+        const bool ipaBootPending =
+            native_ipa_complete[0] != 0 &&
+            native_ipa_host[1] != 0 &&
+            ((native_ipa_init[0] == 3 && !native_ipa_init[1]) ||
+             (native_ipa_init[0] == 4 && gIpaInitAttempts < 5u) ||
+             (native_ipa_init[0] == 5 && native_ipa_init[17] && !native_ipa_notify[7] && !native_ipa_publish[2]));
+        const bool wanOpen =
+            native_xigua_wan[1] == 5u && !native_xigua_wan[2] && baseband.published;
+        const bool wanTxInflight = baseband.tx.produced != baseband.tx.reclaimed;
+        const bool simFastScan = ms.recovery.fastUntil != 0u || ms.recovery.inflight != 0u;
+
+        const QcomSdx70WorkerState ws = {
+            glinkUp ? uint8_t(1u) : uint8_t(0u),
+            gProxyVotes.held,
+            txPending ? uint8_t(1u) : uint8_t(0u),
+            ipaBootPending ? uint8_t(1u) : uint8_t(0u),
+            simFastScan ? uint8_t(1u) : uint8_t(0u),
+            wanOpen ? uint8_t(1u) : uint8_t(0u),
+            wanTxInflight ? uint8_t(1u) : uint8_t(0u),
+            qcom_sdx70_wan_burst_active(nowMs, wanLastActivityMs),
+        };
+        (void)waitForWake(qcom_sdx70_worker_timeout_ms(&ws));
     }
 }
 
