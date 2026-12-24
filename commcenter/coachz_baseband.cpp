@@ -1087,6 +1087,8 @@ public:
   bool setup(uint32_t channel)
   {
     fChannel = channel;
+    setProperty("ABPInterfaceUnit", 0ull, 32);
+    setProperty("IOUserClientClass", "AppleBasebandPCIUserClient");
     return setProperty(CBH_PROTOCOL_KEY, cbh_published[channel]);
   }
   // IOABPClass::start_nl puts ABPInterfaceProtocol straight in the IOServiceMatching dictionary. IOKit does not compare a key it does not know: the
@@ -1432,6 +1434,14 @@ OSDefineMetaClassAndStructors(AppleBasebandUserClient, IOUserClient)
 class AppleBaseband : public IOService {
   OSDeclareDefaultStructors(AppleBaseband)
 public:
+  bool start(IOService *provider) override
+  {
+    if (!IOService::start(provider)) return false;
+    setProperty("BasebandChipID", uint64_t(CBS_CHIP_ID), 32);
+    setProperty("BasebandRadioType", "Mav25");
+    setProperty("PCIDriverIsUp", kOSBooleanTrue);
+    return true;
+  }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
     if (!__atomic_fetch_add(&bb_baseband_opens, 1u, __ATOMIC_RELAXED))
@@ -1570,22 +1580,21 @@ extern "C" void coachz_baseband_configure(void (*send)(uint32_t, uint32_t, uint3
     IOLockUnlock(bb_lock);
     made += service != nullptr;
   }
+  /* Publish a single AppleBasebandPCIMAVControl (subclass of AppleBasebandPCIControl, so
+   * IOServiceMatching for either class finds exactly 1 service) and V57AP-native BHI/MHI
+   * PCI interfaces only — stock V57AP kernel has no IOAppleConvergedIPC kext. */
   made += provider && bb_publish<AppleBasebandPCIMAVControl>(provider);
-  made += provider && bb_publish<AppleBasebandPCIControl>(provider);
-  made += provider && bb_publish<AppleConvergedIPCBBControl>(provider);
-  made += provider && bb_publish<IOAppleConvergedIPCControl>(provider);
   for (uint32_t c = 0; c < CBH_PUBLISHED; c++) {
     if (c == CBH_PBL || c == CBH_SAHARA)
       made += provider && bb_publish<AppleBasebandPCIBHIInterface>(provider, c);
     else
       made += provider && bb_publish<AppleBasebandPCIMHIInterface>(provider, c);
-    made += provider && bb_publish<IOAppleConvergedIPCInterface>(provider, c);
   }
   made += provider && bb_publish<AppleBasebandPCIMAVPDPManager>(provider);
   made += provider && bb_publish<AppleIPAppender>(provider);
   bb_published = 1;
-  printf("COACHZ baseband: %d of %u services published (AppleBaseband@%s, PCI/MAV/ACIPC controls, %u BHI/MHI+ACIPC channels, PDP manager, AppleIPAppender)\n",
-         made, 7u + 2u * CBH_PUBLISHED, attachedDt ? "/baseband" : "IOResources", CBH_PUBLISHED);
+  printf("COACHZ baseband: %d of %u services published (AppleBaseband@%s, AppleBasebandPCIMAVControl, %u BHI/MHI channels, PDP manager, AppleIPAppender)\n",
+         made, 4u + CBH_PUBLISHED, attachedDt ? "/baseband" : "IOResources", CBH_PUBLISHED);
 }
 
 extern "C" void coachz_baseband_new_server(uint32_t service, uint32_t version_instance, uint32_t node, uint32_t port)

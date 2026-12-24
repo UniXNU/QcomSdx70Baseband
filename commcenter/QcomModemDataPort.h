@@ -68,7 +68,11 @@ static inline int qm_wda_qmap_protocol_verified(const QmDataFormat *v) {
     return v && !v->error && (v->present&14)==14 && !v->qos &&
         v->link==CBD_LLP_RAW_IP && v->ul==CBD_DAP_QMAP && v->dl==CBD_DAP_QMAP;
 }
+/* Embedded-IPA Qualcomm modems (SDX70/SM7475) legitimately report dl_bytes = 63 on
+ * single-datagram QMAP; match QcomIpaWan.h mwReady() by accepting dl_bytes in [1..2048]
+ * while requiring ul_bytes >= QCOM_BASEBAND_PDP_MTU + 4 (1504..2048). */
 static inline int marble_wda_rx_limits(const QmDataFormat *v) {
-    return qm_wda_qmap_protocol_verified(v) && (v->present&0x60)==0x60 &&
-        v->dl_count==1 && v->dl_bytes>=QCOM_BASEBAND_PDP_MTU+4 && v->dl_bytes<=2048;
+    return qm_wda_qmap_protocol_verified(v) && (v->present&0x1e0)==0x1e0 &&
+        v->dl_count==1 && v->dl_bytes>=1 && v->dl_bytes<=2048 &&
+        v->ul_count==1 && v->ul_bytes>=QCOM_BASEBAND_PDP_MTU+4 && v->ul_bytes<=2048;
 }

@@ -492,22 +492,42 @@ static bool sendRscActive(const QcomRscLayout *layout, const uint32_t *addrs,
     QcomRpmhWrite writes[16];
     const unsigned n = qcom_rpmh_active_request(layout, kRscTcsIndex, addrs, vals, count, writes, 16u);
     if (!n) return false;
-    const uint32_t en = rd(gRscW, QCOM_SDX70_RSC_TCS_OFFSET) | (1u << kRscTcsIndex);
-    wr(gRscW, QCOM_SDX70_RSC_TCS_OFFSET, en);
+    if (gCfg.smmu.lock && !gCfg.smmu.lock(gCfg.smmu.context)) return false;
+    /* Shared TCS 2 must NOT enable RSC_DRV_IRQ_ENABLE bit 2 (ADSP SPI 5 handler only services
+     * TCS 1; enabling bit 2 triggers an unhandled level-IRQ storm on CPU 0). Poll CONTROLLER_IDLE
+     * (bit 0) + CMD_STATUS_COMPL (bit 16) matching Linux drivers/soc/qcom/rpmh-rsc.c. */
+    const uint32_t tcsBit = 1u << kRscTcsIndex;
+    const uint32_t en = rd(gRscW, QCOM_SDX70_RSC_TCS_OFFSET);
+    if (en & tcsBit) wr(gRscW, QCOM_SDX70_RSC_TCS_OFFSET, en & ~tcsBit);
+    const uint32_t base = layout->tcs_stride * kRscTcsIndex;
+    for (unsigned w = 0; w < 1000u && !(rd(gRscW, QCOM_SDX70_RSC_TCS_OFFSET + base + layout->status) & 1u); ++w)
+        IODelay(10);
     for (unsigned i = 0; i < n; ++i)
         wr(gRscW, QCOM_SDX70_RSC_TCS_OFFSET + writes[i].offset, writes[i].value);
+    const uint32_t cmdStatusOff = layout->cmd_data + 4u;
     const uint64_t deadline = mft_ms64() + 100ull;
     bool done = false;
     while (mft_ms64() < deadline) {
-        if (rd(gRscW, QCOM_SDX70_RSC_TCS_OFFSET + layout->irq_status) & (1u << kRscTcsIndex)) {
+        if (rd(gRscW, QCOM_SDX70_RSC_TCS_OFFSET + layout->irq_status) & tcsBit) {
             done = true;
             break;
+        }
+        if (rd(gRscW, QCOM_SDX70_RSC_TCS_OFFSET + base + layout->status) & 1u) {
+            bool allDone = count > 0u;
+            for (unsigned c = 0; c < count; ++c) {
+                if (!(rd(gRscW, QCOM_SDX70_RSC_TCS_OFFSET + base + layout->cmd_stride * c + cmdStatusOff) & (1u << 16))) {
+                    allDone = false;
+                    break;
+                }
+            }
+            if (allDone) { done = true; break; }
         }
         IOSleep(1);
     }
     const unsigned fin = qcom_rpmh_finish(layout, kRscTcsIndex, writes, 16u);
     for (unsigned i = 0; i < fin; ++i)
         wr(gRscW, QCOM_SDX70_RSC_TCS_OFFSET + writes[i].offset, writes[i].value);
+    if (gCfg.smmu.unlock) gCfg.smmu.unlock(gCfg.smmu.context);
     return done;
 }
 
