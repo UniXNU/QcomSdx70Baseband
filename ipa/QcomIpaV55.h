@@ -46,16 +46,21 @@ extern "C" {
 #define QCOM_IPA_V55_EP_CMD_TX          14u
 #define QCOM_IPA_V55_EP_MODEM_DL_NLO    15u
 #define QCOM_IPA_V55_EP_LAN_RX          16u
-#define QCOM_IPA_V55_EP_MODEM_AP_RX     21u
-#define QCOM_IPA_V55_EP_WAN_RX          23u
+/* Official SM8550 dataipa [IPA_5_5] consumer pipe mapping (sm8550 ipa_utils.c):
+ *   ep 21 = Q6_UL_NLO_ACK_CONS (ch 6), ep 22 = Q6_WAN_CONS (ch 7),
+ *   ep 23 = APPS_WAN_COAL_CONS (ch 4), ep 24 = APPS_WAN_CONS (ch 1). */
+#define QCOM_IPA_V55_EP_MODEM_AP_RX     22u
+#define QCOM_IPA_V55_EP_WAN_RX          24u
 
 /* IPA register offsets relative to QCOM_IPA_V55_REG_BASE
  * Verified against torvalds/linux/drivers/net/ipa/reg/ipa_reg-v5.5.c and
  * SM8550 dataipa ipahal_reg.c (IPA_HW_v5_5). */
 #define QCOM_IPA_REG_FLAVOR_0             0x0000u
 #define QCOM_IPA_REG_COMP_CFG             0x0048u
+#define QCOM_IPA_COMP_CFG_GSI_INORDER_DIS ((1u << 7) | (1u << 8))
 #define QCOM_IPA_REG_CLKON_CFG            0x0050u
 #define QCOM_IPA_REG_ROUTE                0x0054u
+#define QCOM_IPA_V55_ROUTE_DEFAULT        ((QCOM_IPA_V55_EP_LAN_RX << 8) | QCOM_IPA_V55_EP_LAN_RX)
 #define QCOM_IPA_REG_SHARED_MEM_SIZE      0x005cu
 #define QCOM_IPA_REG_QSB_MAX_WRITES       0x0070u
 #define QCOM_IPA_REG_QSB_MAX_READS        0x0074u
@@ -63,6 +68,8 @@ extern "C" {
 #define QCOM_IPA_CACHE_FLUSH_ROUTER       (1u << 0)
 #define QCOM_IPA_CACHE_FLUSH_FILTER       (1u << 4)
 #define QCOM_IPA_REG_PROC_CTX_BASE        0x0478u
+#define QCOM_IPA_REG_IDLE_INDICATION_CFG  0x04a8u
+#define QCOM_IPA_V55_IDLE_DEBOUNCE_THRESH 256u
 #define QCOM_IPA_REG_QTIME_TIMESTAMP      0x04acu
 #define QCOM_IPA_REG_QTIME_DIVIDER        0x04b0u
 #define QCOM_IPA_REG_QTIME_GRANULARITY    0x04b4u
@@ -123,9 +130,10 @@ static const uint32_t qcom_ipa_v55_rsrc_dst[QCOM_IPA_V55_DST_RSRC_TYPES][QCOM_IP
     { QCOM_IPA_RSRC_PACK(0, 63, 0, 63), QCOM_IPA_RSRC_PACK(0, 0, 0, 0), QCOM_IPA_RSRC_PACK(0, 0, 0, 0), QCOM_IPA_RSRC_PACK(0, 0, 0, 0) },
 };
 
-/* QSB master limits (DDR reads=12, PCIe reads=8) */
+/* QSB master limits (GEN_QMB_0 DDR reads=12 in bits 3:0, GEN_QMB_1 PCIe reads=8 in bits 7:4;
+ * verified against torvalds/linux/drivers/net/ipa/reg/ipa_reg-v5.5.c & ipa_data-v5.5.c). */
 #define QCOM_IPA_V55_QSB_MAX_WRITES     0x00000000u
-#define QCOM_IPA_V55_QSB_MAX_READS      ((12u) | (8u << 8))
+#define QCOM_IPA_V55_QSB_MAX_READS      ((12u) | (8u << 4))
 
 /* IPA v5.5 SRAM local memory region offsets (relative to QCOM_IPA_V55_SHARED_BASE) */
 #define QCOM_IPA_SRAM_UC_EVENT_RING     0x0000u
@@ -184,7 +192,7 @@ static inline int qcom_ipa_v55_sram_guards(volatile uint32_t *ram, size_t bytes,
         QCOM_IPA_SRAM_V4_ROUTE_HASHED,  QCOM_IPA_SRAM_V4_ROUTE,
         QCOM_IPA_SRAM_V6_ROUTE_HASHED,  QCOM_IPA_SRAM_V6_ROUTE,
         QCOM_IPA_SRAM_MODEM_HEADER,     QCOM_IPA_SRAM_MODEM_PROC_CTX,
-        QCOM_IPA_SRAM_STATS_QUOTA_MODEM, QCOM_IPA_SRAM_AP_V4_FILTER,
+        QCOM_IPA_SRAM_STATS_QUOTA_MODEM,
         QCOM_IPA_SRAM_STATS_FR,         QCOM_IPA_SRAM_MODEM,
         QCOM_IPA_SRAM_PDN_CONFIG
     };
@@ -231,7 +239,7 @@ struct QcomGsiRing {
  *   0: CMD_TX  (ch=12, ep=14, tx=1)
  *   1: LAN_RX  (ch=13, ep=16, tx=0)
  *   2: WAN_TX  (ch=11, ep=2,  tx=1)
- *   3: WAN_RX  (ch=1,  ep=23, tx=0) */
+ *   3: WAN_RX  (ch=1,  ep=24, tx=0) */
 static inline int qcom_gsi_ring(struct QcomGsiRing *out, unsigned index,
                                 unsigned channels, unsigned events, uint32_t bytes)
 {

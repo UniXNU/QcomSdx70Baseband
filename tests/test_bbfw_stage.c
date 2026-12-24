@@ -248,6 +248,25 @@ int main(void)
     snprintf(check_path, sizeof(check_path), "%s/sequencer_ram.elf", bad_dir);
     assert(stat(check_path, &st) != 0);
 
-    printf("PASS QcomBbfwStage (STORED + DEFLATE + atomic rename + IM4M DER + traversal guard + CRC32 + Boot #2 fast-path)\n");
+    /* Existing read-only parent prefix test: chmod 0555 parent must NOT fail qcom_bbfw_mkdir_p
+     * on a writable subdirectory (mirrors iOS RO APFS "/" -> RW "/private/var/ngpu/preboot"). */
+    char ro_parent[256], rw_child[256], leaf_dir[256];
+    snprintf(ro_parent, sizeof(ro_parent), "%s/ro_root", root);
+    snprintf(rw_child, sizeof(rw_child), "%s/writable", ro_parent);
+    snprintf(leaf_dir, sizeof(leaf_dir), "%s/a/b/c", rw_child);
+    assert(qcom_bbfw_mkdir_p(rw_child, 0755) == 0);
+    assert(chmod(ro_parent, 0555) == 0);
+    assert(qcom_bbfw_mkdir_p(leaf_dir, 0755) == 0);
+    assert(stat(leaf_dir, &st) == 0 && S_ISDIR(st.st_mode));
+    assert(chmod(ro_parent, 0755) == 0);
+
+    /* Non-directory prefix must still fail cleanly with -ENOTDIR */
+    char file_prefix[256], bad_under_file[256];
+    snprintf(file_prefix, sizeof(file_prefix), "%s/not_a_dir", root);
+    snprintf(bad_under_file, sizeof(bad_under_file), "%s/sub", file_prefix);
+    write_file_bytes(file_prefix, "x", 1u);
+    assert(qcom_bbfw_mkdir_p(bad_under_file, 0755) == -ENOTDIR);
+
+    printf("PASS QcomBbfwStage (STORED + DEFLATE + atomic rename + IM4M DER + RO-parent mkdir_p + traversal guard + CRC32 + Boot #2 fast-path)\n");
     return 0;
 }
