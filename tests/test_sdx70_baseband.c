@@ -38,6 +38,7 @@
 #include "../commcenter/MarbleRadioStatus.h"
 #include "../commcenter/QcomModemRadio.h"
 #include "../commcenter/MarbleCellularService.h"
+#include "../commcenter/QcomSdx70Diag.h"
 
 #ifdef __cplusplus
 #include "../ims/QcomModemWdsSession.h"
@@ -1624,6 +1625,158 @@ static void test_real_sim_online_and_abp_recovery(void)
     if (!failures) printf("PASS Real-SIM (Slot 1 & Slot 2) Online Transition, BSP Activation & ABP Reset Mode=3 Recovery\n");
 }
 
+/* ------------------------------------------------------------------ 10. Sdx70Diag zero-PII snapshot */
+static void test_sdx70_diag_snapshot(void)
+{
+    struct QcomSdx70Diag d;
+    qcom_sdx70_diag_init(&d);
+    CHECK(!d.dirty && !d.uim_valid && d.num_cards == 0u);
+    CHECK(d.gw0_idx == 0xffffu && d.gw1_idx == 0xffffu && d.c1x0_idx == 0xffffu && d.c1x1_idx == 0xffffu);
+    CHECK(d.card[0].card_state == -1 && d.card[0].app0_type == -1 && d.card[0].app0_state == -1);
+    CHECK(d.card[1].card_state == -1 && d.card[1].app1_type == -1 && d.card[1].app1_state == -1);
+    CHECK(d.dms_mode == -1 && d.dms_rc == -1 && d.uim_rc == -1 && d.slot_rc == -1);
+
+    /* Skip reason recording, dedup dirty flag, sanitization, and truncation */
+    qcom_sdx70_diag_record_skip(&d, "uim_wait");
+    CHECK(d.dirty == 1u && strcmp(d.radio_skip_reason, "uim_wait") == 0);
+    d.dirty = 0u;
+    qcom_sdx70_diag_record_skip(&d, "uim_wait");
+    CHECK(d.dirty == 0u);
+    qcom_sdx70_diag_record_skip(&d, "a\nb\x01" "c_very_long_reason_exceeding_buffer");
+    CHECK(d.dirty == 1u && strlen(d.radio_skip_reason) == QCOM_SDX70_DIAG_REASON_MAX - 1u);
+    CHECK(d.radio_skip_reason[1] == '?' && d.radio_skip_reason[3] == '?');
+
+    /* TFTP hit/miss tracking, deduplication, empty path, sanitization, and 8-path cap */
+    d.dirty = 0u;
+    qcom_sdx70_diag_record_tftp_stat(&d, "image/modem_pr/mcfg/a.mbn", 0);
+    CHECK(d.tftp_hits == 1u && d.tftp_misses == 0u && d.tftp_miss_count == 0u && d.dirty == 1u);
+    qcom_sdx70_diag_record_tftp_stat(&d, "image/modem_pr/miss1.cfg", -2);
+    qcom_sdx70_diag_record_tftp_stat(&d, "image/modem_pr/miss1.cfg", -2);
+    qcom_sdx70_diag_record_tftp_stat(&d, "", -13);
+    qcom_sdx70_diag_record_tftp_stat(&d, NULL, -5);
+    CHECK(d.tftp_hits == 1u && d.tftp_misses == 4u && d.tftp_last_miss_rc == -5);
+    CHECK(d.tftp_miss_count == 2u);
+    CHECK(strcmp(d.tftp_miss_paths[0], "image/modem_pr/miss1.cfg") == 0 && d.tftp_miss_rcs[0] == -2);
+    CHECK(strcmp(d.tftp_miss_paths[1], "<empty>") == 0 && d.tftp_miss_rcs[1] == -5);
+
+    char pathbuf[160];
+    for (unsigned i = 0; i < 10u; ++i) {
+        snprintf(pathbuf, sizeof(pathbuf), "mcfg/unique_%u.mbn", i);
+        qcom_sdx70_diag_record_tftp_stat(&d, pathbuf, -2);
+    }
+    CHECK(d.tftp_miss_count == QCOM_SDX70_DIAG_TFTP_MISSES_MAX);
+    CHECK(d.tftp_misses == 14u);
+    CHECK(strcmp(d.tftp_miss_paths[2], "mcfg/unique_0.mbn") == 0);
+    CHECK(strcmp(d.tftp_miss_paths[7], "mcfg/unique_5.mbn") == 0);
+
+    /* Verify long miss path truncates safely with NUL termination */
+    struct QcomSdx70Diag dlong;
+    qcom_sdx70_diag_init(&dlong);
+    memset(pathbuf, 'x', sizeof(pathbuf) - 1u);
+    pathbuf[sizeof(pathbuf) - 1u] = '\0';
+    pathbuf[3] = '\x7f';
+    qcom_sdx70_diag_record_tftp_stat(&dlong, pathbuf, -2);
+    CHECK(dlong.tftp_miss_count == 1u && strlen(dlong.tftp_miss_paths[0]) == QCOM_SDX70_DIAG_TFTP_PATH_MAX - 1u);
+    CHECK(dlong.tftp_miss_paths[0][3] == '?');
+
+    /* Physical slot snapshot dirty tracking */
+    d.dirty = 0u;
+    qcom_sdx70_diag_set_slots(&d, 2u, 2u, 1u, 1u, 1u, 0u, 0u, 0x0101u, 0u, 0);
+    CHECK(d.dirty == 1u && d.slot_count == 2u && d.slot_presence[0] == 2u && d.route[0] == 0x0101u && d.slot_rc == 0);
+    d.dirty = 0u;
+    qcom_sdx70_diag_set_slots(&d, 2u, 2u, 1u, 1u, 1u, 0u, 0u, 0x0101u, 0u, 0);
+    CHECK(d.dirty == 0u);
+
+#ifdef __cplusplus
+    /* End-to-end QMI UIM 0x2f TLV 0x10 wire decode -> msCards (MsWaiting) -> QcomSdx70Diag snapshot:
+     * Card 0 present, unbound gw0=0xffff, 2 apps: USIM (type=2, state=1 DETECTED, pin1=2) + ISIM (type=5, state=1)
+     * Card 1 absent. Ensures unbound app0/app1 are visible in diagnostics while zero AID bytes are retained. */
+    uint8_t sdu[128] = {};
+    sdu[0] = 2u; sdu[1] = 9u; sdu[2] = 0u; sdu[3] = 0x2fu; sdu[4] = 0u;
+    uint32_t w = 7u;
+    const uint8_t ok_res[4] = { 0, 0, 0, 0 };
+    w += cbd_tlv(sdu + w, sizeof(sdu) - w, 0x02u, ok_res, 4u);
+
+    uint8_t tlv10[96] = {};
+    unsigned t = 0u;
+    /* gw0=0xffff, c1x0=0xffff, gw1=0xffff, c1x1=0xffff */
+    for (unsigned i = 0; i < 8u; ++i) tlv10[t++] = 0xffu;
+    tlv10[t++] = 2u; /* 2 logical cards */
+    /* Card 0: present=1, upin_state=0, upin_retries=3, upuk_retries=10, err=0, num_apps=2 */
+    tlv10[t++] = 1u; tlv10[t++] = 0u; tlv10[t++] = 3u; tlv10[t++] = 10u; tlv10[t++] = 0u; tlv10[t++] = 2u;
+    /* App 0: USIM(2), DETECTED(1), perso(0,0,0,0), aid_len=7, aid, univ_pin=0, pin1_state=2, retries */
+    tlv10[t++] = 2u; tlv10[t++] = 1u; t += 4u;
+    tlv10[t++] = 7u;
+    const uint8_t usim_aid[7] = { 0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02 };
+    memcpy(tlv10 + t, usim_aid, sizeof(usim_aid)); t += sizeof(usim_aid);
+    tlv10[t++] = 0u; tlv10[t++] = 2u; t += 5u;
+    /* App 1: ISIM(5), DETECTED(1), perso(0,0,0,0), aid_len=7, aid, univ_pin=0, pin1_state=0, retries */
+    tlv10[t++] = 5u; tlv10[t++] = 1u; t += 4u;
+    tlv10[t++] = 7u;
+    const uint8_t isim_aid[7] = { 0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x04 };
+    memcpy(tlv10 + t, isim_aid, sizeof(isim_aid)); t += sizeof(isim_aid);
+    tlv10[t++] = 0u; tlv10[t++] = 0u; t += 5u;
+    /* Card 1: absent=0, ..., num_apps=0 */
+    tlv10[t++] = 0u; t += 5u;
+
+    w += cbd_tlv(sdu + w, sizeof(sdu) - w, 0x10u, tlv10, t);
+    cbd_wr16(sdu + 5u, w - 7u);
+
+    uint32_t decoded[5] = {};
+    CHECK(marble_radio_decode(1u, 9u, sdu, w, decoded) == 0);
+    CHECK(decoded[0] == 2u && decoded[1] == 1u && decoded[2] == 0u && decoded[3] == 2u && decoded[4] == 0xffffu);
+
+    QmStatus u = {};
+    MarbleUsimView view = {};
+    CHECK(marble_uim_view(sdu, w, &u, &view) == 1);
+    CHECK(u.cards == 2u && view.count[0] == 1u && view.pin[0] == 2u && view.upin[0] == 0u);
+    const MarbleSimCards mc = msCards(u);
+    CHECK(mc.readyMask == 0u && mc.line[0].state == MsWaiting && mc.line[1].state == MsEmpty);
+
+    struct QcomSdx70DiagCard cards[2];
+    for (unsigned i = 0; i < 2u; ++i) {
+        qcom_sdx70_diag_clear_card(&cards[i]);
+        if (i < u.cards) {
+            cards[i].card_state = (int32_t)u.card_state[i];
+            cards[i].error_code = (int32_t)u.card_error[i];
+            cards[i].num_apps = (int32_t)u.application_count[i];
+            cards[i].upin_state = (int32_t)view.upin[i];
+            if (view.count[i]) cards[i].pin1_state = (int32_t)view.pin[i];
+            if (u.application_count[i] > 0u) {
+                cards[i].app0_type = (int32_t)u.application_type[i][0];
+                cards[i].app0_state = (int32_t)u.application_state[i][0];
+            }
+            if (u.application_count[i] > 1u) {
+                cards[i].app1_type = (int32_t)u.application_type[i][1];
+                cards[i].app1_state = (int32_t)u.application_state[i][1];
+            }
+        }
+        cards[i].sim_state = (int32_t)mc.line[i].state;
+        cards[i].sim_sub = (int32_t)mc.line[i].subscription;
+    }
+    d.dirty = 0u;
+    qcom_sdx70_diag_set_uim(&d, u.cards, u.provisioning_index[0], u.provisioning_index[2],
+                            u.provisioning_index[1], u.provisioning_index[3],
+                            cards, 0u, 0u, 0u, 0u, mc.readyMask);
+    CHECK(d.dirty == 1u && d.uim_valid == 1u && d.num_cards == 2u);
+    CHECK(d.gw0_idx == 0xffffu && d.gw1_idx == 0xffffu);
+    CHECK(d.card[0].card_state == 1 && d.card[0].error_code == 0 && d.card[0].num_apps == 2);
+    CHECK(d.card[0].app0_type == 2 && d.card[0].app0_state == 1 && d.card[0].pin1_state == 2);
+    CHECK(d.card[0].app1_type == 5 && d.card[0].app1_state == 1);
+    CHECK(d.card[0].sim_state == MsWaiting && d.card[0].sim_sub == 0);
+    CHECK(d.card[1].card_state == 0 && d.card[1].num_apps == 0 && d.card[1].app0_type == -1 && d.card[1].sim_state == MsEmpty);
+
+    /* Ensure repeating the exact same UIM snapshot does not re-dirty */
+    d.dirty = 0u;
+    qcom_sdx70_diag_set_uim(&d, u.cards, u.provisioning_index[0], u.provisioning_index[2],
+                            u.provisioning_index[1], u.provisioning_index[3],
+                            cards, 0u, 0u, 0u, 0u, mc.readyMask);
+    CHECK(d.dirty == 0u);
+#endif
+
+    if (!failures) printf("PASS Sdx70Diag Zero-PII Snapshot (UIM 0x2f, Slots, Skip Reason, TFTP Misses)\n");
+}
+
 int main(void)
 {
     test_control_context_64bit();
@@ -1640,6 +1793,7 @@ int main(void)
     test_real_sim_online_and_abp_recovery();
     test_sahara_chip_and_pk_hash();
     test_mpss_proxy_votes_and_irq_wait();
+    test_sdx70_diag_snapshot();
 #ifdef __cplusplus
     test_ims_verify_stop_and_dsds_and_voice();
 #endif
