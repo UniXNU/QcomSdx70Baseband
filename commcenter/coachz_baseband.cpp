@@ -38,6 +38,7 @@ extern "C" { volatile uint32_t native_xigua_frames[12],native_xigua_signal_deliv
 #define BB_READS 8u                      // asynchronous reads waiting for a frame, per channel
 #include "XiguaBasebandQueueBounds.h"
 #include "XiguaBasebandControlContext.h"
+#include "XiguaBasebandTx.h"
 #define BB_TX XBB_TX_LIMIT                        // QMI messages waiting for the Wi-Fi thread
 #define BB_SYNC_READ_SECONDS 30u
 
@@ -900,7 +901,9 @@ IOReturn AppleBasebandPCIUserClient::write(IOExternalMethodArguments *args)
   if (!copy) return kIOReturnBadArgument;
   IOLockLock(bb_lock);
   bb_host_write(fChannel, copy, len);
+  const bool needKick = (fChannel == CBH_QMUX1 || fChannel == CBH_QMUX2);
   IOLockUnlock(bb_lock);
+  if (needKick) xigua_baseband_tx_kick();
   IOFreeData(copy, len);
   if (bb_async(args)) bb_reply(args, kIOReturnSuccess, 1, len);
   return kIOReturnSuccess;
@@ -1402,7 +1405,8 @@ public:
       abp[16]=bb_control.resets;abp[17]=bb_control.calls;
       abp[18]=bb_control.unsupported;abp[19]=bb_control.last_unsupported;
     }
-    if (!result && bb_native_control.epoch && (reset || selector==CBC_POWER)) {
+    const bool needKick = (!result && bb_native_control.epoch && (reset || selector == CBC_POWER));
+    if (needKick) {
       const unsigned retire = xigua_baseband_boot_power_gate_update(
           reset ? 1u : 0u, selector==CBC_POWER ? 1u : 0u,
           bb_control.powered ? 1u : 0u, bb_native_boot_ready_seen ? 1u : 0u,
@@ -1423,6 +1427,7 @@ public:
       bb_flush(CBH_SAHARA);
     }
     IOLockUnlock(bb_lock);
+    if (needKick) xigua_baseband_tx_kick();
     if (result == CBC_UNSUPPORTED) printf("COACHZ baseband: AppleBaseband selector %u unsupported\n", selector);
     for (uint32_t i = 0; i < nout; i++) args->scalarOutput[i] = out[i];
     args->scalarOutputCount = nout;

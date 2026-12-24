@@ -21,6 +21,8 @@
 #include "../transport/QcomSdx70Pas.h"
 #include "../transport/QcomSdx70Assign.h"
 #include "../transport/QcomSdx70LowMeta.h"
+#include "../transport/QcomSdx70Power.h"
+#include "../transport/QcomRpmh.h"
 #include "../transport/QcomSmem.h"
 #include "../transport/QcomGlink.h"
 #include "../transport/QcomQrtr.h"
@@ -1244,6 +1246,235 @@ static void test_sahara_chip_and_pk_hash(void)
     if (!failures) printf("PASS Sahara ChipId (0x%08x) & PK-Hash\n", (unsigned)CBS_CHIP_ID);
 }
 
+struct FakeWaitCtx {
+    volatile uint32_t *flags;
+    uint32_t inject_in_assert;
+    int assert_ret;
+    int block_ret;
+    uint32_t last_timeout_ms;
+    unsigned assert_calls;
+    unsigned clear_calls;
+    unsigned block_calls;
+};
+
+static int fake_assert_wait(void *c, uint32_t timeout_ms)
+{
+    struct FakeWaitCtx *w = (struct FakeWaitCtx *)c;
+    w->assert_calls++;
+    w->last_timeout_ms = timeout_ms;
+    if (w->inject_in_assert && w->flags)
+        __atomic_fetch_or(w->flags, w->inject_in_assert, __ATOMIC_SEQ_CST);
+    return w->assert_ret;
+}
+
+static void fake_clear_wait(void *c)
+{
+    struct FakeWaitCtx *w = (struct FakeWaitCtx *)c;
+    w->clear_calls++;
+}
+
+static int fake_block(void *c)
+{
+    struct FakeWaitCtx *w = (struct FakeWaitCtx *)c;
+    w->block_calls++;
+    return w->block_ret;
+}
+
+/* ------------------------------------------------------------------ 9. MPSS Proxy Votes & IRQ-Driven Worker */
+static void test_mpss_proxy_votes_and_irq_wait(void)
+{
+    /* A. Proxy vote lifecycle: unconfigured -> cold boot assert -> READY (hold) ->
+     *    HANDOVER (release once) -> SSR re-assert -> HANDOVER -> error cleanup -> fatal crash */
+    QcomSdx70ProxyVotes pv;
+    memset(&pv, 0, sizeof(pv));
+    uint32_t addrs[2] = { 0, 0 }, vals[2] = { 0, 0 };
+    unsigned count = 0u;
+
+    /* Unconfigured state rejects assert/release cleanly */
+    CHECK(!qcom_sdx70_proxy_prepare_assert(&pv, addrs, vals, &count));
+    CHECK(!qcom_sdx70_proxy_prepare_release(&pv, addrs, vals, &count));
+    CHECK(qcom_sdx70_proxy_smp2p_action(&pv, QCOM_SDX70_SMP2P_HANDOVER) == QCOM_SDX70_PROXY_NONE);
+    CHECK(!qcom_sdx70_proxy_configure(&pv, 0u, 10u, 0x30020u, 8u));
+
+    /* Configure SM8550 cx.lvl (e.g. 12 levels -> max index 11) + mss.lvl (9 levels -> max index 8) */
+    const uint32_t cx_addr = 0x30000u, cx_max = 11u;
+    const uint32_t mss_addr = 0x30020u, mss_max = 8u;
+    CHECK(qcom_sdx70_proxy_configure(&pv, cx_addr, cx_max, mss_addr, mss_max) == 1);
+    CHECK(pv.configured == 1u && pv.held == 0u && pv.handed_over == 0u);
+
+    /* Cold boot assert */
+    CHECK(qcom_sdx70_proxy_prepare_assert(&pv, addrs, vals, &count) == 1);
+    CHECK(count == 2u && addrs[0] == cx_addr && vals[0] == cx_max && addrs[1] == mss_addr && vals[1] == mss_max);
+    /* Verify RSC v3 active request encoding for assert on TCS 2 */
+    const QcomRscLayout layout = qcom_rsc_layout(QCOM_SDX70_RSC_MAJOR_V3);
+    QcomRpmhWrite writes[16];
+    CHECK(qcom_rpmh_active_request(&layout, 2u, addrs, vals, count, writes, 16u) > 0u);
+    qcom_sdx70_proxy_commit_assert(&pv);
+    CHECK(pv.held == 1u && pv.handed_over == 0u && pv.assert_count == 1u && pv.release_count == 0u);
+
+    /* SMP2P READY alone (0x2) must NOT release proxy votes yet */
+    CHECK(qcom_sdx70_proxy_smp2p_action(&pv, QCOM_SDX70_SMP2P_READY) == QCOM_SDX70_PROXY_NONE);
+
+    /* SMP2P READY | HANDOVER (0x6) triggers handover release */
+    const uint32_t smp2p_handover = QCOM_SDX70_SMP2P_READY | QCOM_SDX70_SMP2P_HANDOVER;
+    CHECK(smp2p_handover == 0x6u);
+    CHECK(qcom_sdx70_proxy_smp2p_action(&pv, smp2p_handover) == QCOM_SDX70_PROXY_RELEASE_HANDOVER);
+
+    /* Simulated transient SMMU/RSC lock failure (prepare without commit): stays held and retries */
+    CHECK(qcom_sdx70_proxy_prepare_release(&pv, addrs, vals, &count) == 1);
+    CHECK(count == 2u && addrs[0] == cx_addr && vals[0] == 0u && addrs[1] == mss_addr && vals[1] == 0u);
+    CHECK(pv.held == 1u && pv.handed_over == 0u && pv.release_count == 0u);
+    CHECK(qcom_sdx70_proxy_smp2p_action(&pv, smp2p_handover) == QCOM_SDX70_PROXY_RELEASE_HANDOVER);
+
+    /* Successful handover RSC write: encodes {cx=0, mss=0} and commits ONCE */
+    CHECK(qcom_rpmh_active_request(&layout, 2u, addrs, vals, count, writes, 16u) > 0u);
+    qcom_sdx70_proxy_commit_release(&pv, 1);
+    CHECK(pv.held == 0u && pv.handed_over == 1u && pv.release_count == 1u);
+
+    /* Subsequent SMP2P polls with 0x6 MUST NOT re-trigger release */
+    CHECK(qcom_sdx70_proxy_smp2p_action(&pv, smp2p_handover) == QCOM_SDX70_PROXY_NONE);
+    CHECK(!qcom_sdx70_proxy_prepare_release(&pv, addrs, vals, &count));
+    CHECK(pv.release_count == 1u);
+
+    /* SSR restart: re-assert proxy votes before PIL auth -> cleared handed_over -> release on new handover */
+    CHECK(qcom_sdx70_proxy_prepare_assert(&pv, addrs, vals, &count) == 1);
+    CHECK(count == 2u && vals[0] == cx_max && vals[1] == mss_max);
+    qcom_sdx70_proxy_commit_assert(&pv);
+    CHECK(pv.held == 1u && pv.handed_over == 0u && pv.assert_count == 2u);
+    CHECK(qcom_sdx70_proxy_smp2p_action(&pv, QCOM_SDX70_SMP2P_READY) == QCOM_SDX70_PROXY_NONE);
+    CHECK(qcom_sdx70_proxy_smp2p_action(&pv, smp2p_handover) == QCOM_SDX70_PROXY_RELEASE_HANDOVER);
+    CHECK(qcom_sdx70_proxy_prepare_release(&pv, addrs, vals, &count) == 1);
+    CHECK(count == 2u && vals[0] == 0u && vals[1] == 0u);
+    qcom_sdx70_proxy_commit_release(&pv, 1);
+    CHECK(pv.held == 0u && pv.handed_over == 1u && pv.release_count == 2u);
+
+    /* Error cleanup path (boot failure after assert): releases votes without marking handover */
+    CHECK(qcom_sdx70_proxy_prepare_assert(&pv, addrs, vals, &count) == 1);
+    qcom_sdx70_proxy_commit_assert(&pv);
+    CHECK(pv.held == 1u && pv.handed_over == 0u && pv.assert_count == 3u);
+    CHECK(qcom_sdx70_proxy_prepare_release(&pv, addrs, vals, &count) == 1);
+    CHECK(count == 2u && vals[0] == 0u && vals[1] == 0u);
+    qcom_sdx70_proxy_commit_release(&pv, 0);
+    CHECK(pv.held == 0u && pv.handed_over == 0u && pv.release_count == 3u);
+    /* Duplicate cleanup is a safe no-op */
+    CHECK(!qcom_sdx70_proxy_prepare_release(&pv, addrs, vals, &count));
+
+    /* Fatal crash before handover releases proxy votes */
+    CHECK(qcom_sdx70_proxy_prepare_assert(&pv, addrs, vals, &count) == 1);
+    qcom_sdx70_proxy_commit_assert(&pv);
+    CHECK(qcom_sdx70_proxy_smp2p_action(&pv, QCOM_SDX70_SMP2P_FATAL) == QCOM_SDX70_PROXY_RELEASE_FATAL);
+    CHECK(qcom_sdx70_proxy_smp2p_action(&pv, QCOM_SDX70_SMP2P_FATAL | QCOM_SDX70_SMP2P_HANDOVER) == QCOM_SDX70_PROXY_RELEASE_FATAL);
+    CHECK(qcom_sdx70_proxy_prepare_release(&pv, addrs, vals, &count) == 1);
+    qcom_sdx70_proxy_commit_release(&pv, 0);
+    CHECK(pv.held == 0u && pv.handed_over == 0u && pv.release_count == 4u);
+
+    /* Single-rail (cx.lvl only, no mss.lvl) emits count == 1 */
+    QcomSdx70ProxyVotes cx_only;
+    memset(&cx_only, 0, sizeof(cx_only));
+    CHECK(qcom_sdx70_proxy_configure(&cx_only, cx_addr, cx_max, 0u, 99u) == 1);
+    CHECK(qcom_sdx70_proxy_prepare_assert(&cx_only, addrs, vals, &count) == 1);
+    CHECK(count == 1u && addrs[0] == cx_addr && vals[0] == cx_max && addrs[1] == 0u && vals[1] == 0u);
+    qcom_sdx70_proxy_commit_assert(&cx_only);
+    CHECK(qcom_sdx70_proxy_prepare_release(&cx_only, addrs, vals, &count) == 1);
+    CHECK(count == 1u && addrs[0] == cx_addr && vals[0] == 0u && addrs[1] == 0u && vals[1] == 0u);
+
+    /* B. Worker idle timeout policy */
+    CHECK(qcom_sdx70_worker_timeout_ms(NULL) == QCOM_SDX70_WAIT_ACTIVE_MS);
+    QcomSdx70WorkerState ws;
+    memset(&ws, 0, sizeof(ws));
+    /* Before GLINK up -> active 2 ms */
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_ACTIVE_MS);
+    /* Booted, proxy released, steady idle -> 100 ms */
+    ws.glink_up = 1u;
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_STEADY_MS);
+    /* Proxy votes still held -> 5 ms */
+    ws.proxy_votes_held = 1u;
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_PENDING_MS);
+    ws.proxy_votes_held = 0u;
+    /* TX backpressure -> 5 ms */
+    ws.tx_pending = 1u;
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_PENDING_MS);
+    ws.tx_pending = 0u;
+    /* IPA boot handshake in flight -> 5 ms */
+    ws.ipa_boot_pending = 1u;
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_PENDING_MS);
+    ws.ipa_boot_pending = 0u;
+    /* WAN GSI rings open & published, idle -> 20 ms */
+    ws.wan_open = 1u;
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_WAN_IDLE_MS);
+    /* Active WAN burst or TX inflight overrides WAN idle -> 2 ms */
+    ws.wan_burst_active = 1u;
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_ACTIVE_MS);
+    ws.wan_burst_active = 0u;
+    ws.wan_tx_inflight = 1u;
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_ACTIVE_MS);
+    ws.wan_tx_inflight = 0u;
+    ws.wan_open = 0u;
+    /* SIM hotplug fast scan -> 20 ms */
+    ws.sim_fast_scan = 1u;
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_WAN_IDLE_MS);
+    ws.sim_fast_scan = 0u;
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_STEADY_MS);
+
+    /* WAN burst hold window boundaries */
+    CHECK(qcom_sdx70_wan_burst_active(1000ull, 0ull) == 0u);
+    CHECK(qcom_sdx70_wan_burst_active(1000ull, 1001ull) == 0u);
+    CHECK(qcom_sdx70_wan_burst_active(1000ull, 1000ull) == 1u);
+    CHECK(qcom_sdx70_wan_burst_active(1199ull, 1000ull) == 1u);
+    CHECK(qcom_sdx70_wan_burst_active(1200ull, 1000ull) == 0u);
+
+    /* C. Race-free interrupt-driven wait protocol */
+    volatile uint32_t wake_flags = 0u;
+    uint32_t out_flags = 0u;
+    struct FakeWaitCtx wctx;
+    const QcomSdx70WaitOps wops = { &wctx, fake_assert_wait, fake_clear_wait, fake_block };
+
+    /* 1. Pre-existing wake bit returns immediately without touching waitq */
+    wake_flags = 0x2u;
+    memset(&wctx, 0, sizeof(wctx));
+    wctx.flags = &wake_flags; wctx.assert_ret = 1; wctx.block_ret = 0;
+    CHECK(qcom_sdx70_wait_for_wake(&wake_flags, 100u, &wops, &out_flags) == 1);
+    CHECK(out_flags == 0x2u && wctx.assert_calls == 0u && wctx.clear_calls == 0u && wctx.block_calls == 0u);
+
+    /* 2. Race window: ISR sets wake bit DURING assert_wait -> caught by re-check -> clear_wait, no block */
+    wake_flags = 0u;
+    memset(&wctx, 0, sizeof(wctx));
+    wctx.flags = &wake_flags; wctx.inject_in_assert = 0x1u; wctx.assert_ret = 1; wctx.block_ret = 0;
+    CHECK(qcom_sdx70_wait_for_wake(&wake_flags, 100u, &wops, &out_flags) == 1);
+    CHECK(out_flags == 0x1u && wctx.assert_calls == 1u && wctx.last_timeout_ms == 100u &&
+          wctx.clear_calls == 1u && wctx.block_calls == 0u);
+
+    /* 3. Wakeup while blocked (thread_block returns THREAD_AWAKENED) */
+    wake_flags = 0u;
+    memset(&wctx, 0, sizeof(wctx));
+    wctx.flags = &wake_flags; wctx.assert_ret = 1; wctx.block_ret = 1;
+    CHECK(qcom_sdx70_wait_for_wake(&wake_flags, 100u, &wops, &out_flags) == 1);
+    CHECK(wctx.assert_calls == 1u && wctx.clear_calls == 0u && wctx.block_calls == 1u);
+
+    /* 4. Clean timeout (no wake bit, thread_block returns THREAD_TIMED_OUT) */
+    wake_flags = 0u;
+    memset(&wctx, 0, sizeof(wctx));
+    wctx.flags = &wake_flags; wctx.assert_ret = 1; wctx.block_ret = 0;
+    CHECK(qcom_sdx70_wait_for_wake(&wake_flags, 100u, &wops, &out_flags) == 0);
+    CHECK(out_flags == 0u && wctx.assert_calls == 1u && wctx.last_timeout_ms == 100u &&
+          wctx.clear_calls == 0u && wctx.block_calls == 1u);
+
+    /* 5. assert_wait returns already-awakened (!THREAD_WAITING) -> no block */
+    wake_flags = 0u;
+    memset(&wctx, 0, sizeof(wctx));
+    wctx.flags = &wake_flags; wctx.assert_ret = 0; wctx.block_ret = 0;
+    CHECK(qcom_sdx70_wait_for_wake(&wake_flags, 5u, &wops, &out_flags) == 1);
+    CHECK(wctx.assert_calls == 1u && wctx.last_timeout_ms == 5u && wctx.clear_calls == 0u && wctx.block_calls == 0u);
+
+    /* 6. Zero timeout defensive guard */
+    wake_flags = 0u;
+    memset(&wctx, 0, sizeof(wctx));
+    CHECK(qcom_sdx70_wait_for_wake(&wake_flags, 0u, &wops, &out_flags) == 0);
+    CHECK(wctx.assert_calls == 0u && wctx.block_calls == 0u);
+
+    if (!failures) printf("PASS MPSS Proxy Votes (Cold/Handover/SSR/Error/Fatal) & Race-Free IRQ Wait\n");
+}
+
 int main(void)
 {
     test_control_context_64bit();
@@ -1258,6 +1489,7 @@ int main(void)
     test_nas_plmn_and_ims_pref();
     test_no_sim_absent_and_cellular_settings();
     test_sahara_chip_and_pk_hash();
+    test_mpss_proxy_votes_and_irq_wait();
 #ifdef __cplusplus
     test_ims_verify_stop_and_dsds_and_voice();
 #endif
