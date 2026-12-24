@@ -44,10 +44,14 @@ int IOObjectRelease(uint32_t object);
 
 static void logLine(const char *msg) {
     if (!msg || !msg[0]) return;
+    const size_t len = strlen(msg);
     fprintf(stderr, "%s", msg);
+    /* Mirror into kernel msgbuf (when hw.unixnu_console_log exists) so persistent boot logs
+     * capture userspace cellular staging status alongside /dev/console output. */
+    (void)sysctlbyname("hw.unixnu_console_log", nullptr, nullptr, const_cast<char *>(msg), len);
     const int cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
     if (cfd >= 0) {
-        (void)write(cfd, msg, strlen(msg));
+        (void)write(cfd, msg, len);
         close(cfd);
     }
 }
@@ -420,7 +424,7 @@ int main(int argc, char **argv) {
             im4mLen ? im4mBuf : nullptr,
             im4mLen,
             QCOM_BBFW_APTICKET_PATH,
-            "/private/var/ngpu/bbfw",
+            "/usr/standalone/update",
             "/private/var/ngpu/preboot",
             &bbfw);
         r.bbfw_reported = 1;
