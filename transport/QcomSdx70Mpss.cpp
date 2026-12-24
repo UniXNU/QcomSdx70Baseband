@@ -176,12 +176,12 @@ enum BootStage : int32_t {
     kBsAssigned   = 2,
     kBsRails      = 3,
     kBsSmp2pIpcc  = 4,
-    kBsDtbLoaded  = 5,
-    kBsQmp        = 6,
-    kBsDtbReset   = 7,
-    kBsModemReset = 8,
-    kBsReady      = 9,
-    kBsIpaFw      = 10,
+    kBsIpaFw      = 5,
+    kBsDtbLoaded  = 6,
+    kBsQmp        = 7,
+    kBsDtbReset   = 8,
+    kBsModemReset = 9,
+    kBsReady      = 10,
     kBsGlinkUp    = 11,
 };
 
@@ -289,6 +289,10 @@ static uint16_t gIpaInitTxn = 1u;
 static uint64_t gIpaInitSentMs = 0;
 static uint32_t gIpaInitAttempts = 0;
 static int32_t gIpaFailDiag = 0;
+static int gIpaSmp2pOut = -1;
+static bool gIpaSmp2pSeen = false;
+static uint32_t gIpaSmp2pLastIn = 0;
+static bool gIpaFwLoaded = false;
 static unsigned radioSeconds = 0;
 
 static MmioWindow gSmemW, gMutexW, gIpccW, gRscW, gQmpW, gLowMetaW, ipaConfig, ipaGsi, ipaSmmu;
@@ -707,6 +711,8 @@ static int openAndSendQmpLoadState()
     return 0;
 }
 
+static int bringUpIpaStackV55();
+
 static void pollSmp2p()
 {
     if (!gSmp2p.in) return;
@@ -714,6 +720,31 @@ static void pollSmp2p()
     if (qcom_smp2p_service(&gSmp2p, "slave-kernel", &val, &changed)) kickSmp2p();
     native_sdx70_boot_stats[10] = int32_t(val);
     if (val & kSmp2pFatal) gSlave |= kFatal;
+
+    /* Answer MPSS SMP2P "ipa" clock-query (bit 0) -> outbound bit 1 (enabled) then bit 0 (valid),
+     * matching Linux drivers/net/ipa/ipa_smp2p.c (sm8550.dtsi ipa_smp2p_in / ipa_smp2p_out). */
+    if (gIpaSmp2pOut >= 0 &&
+        qcom_smp2p_check_in(gSmp2p.in, gSmp2p.local_pid, gSmp2p.remote_pid) == 0) {
+        const int ipaIdx = qcom_smp2p_find_in(&gSmp2p, "ipa");
+        if (ipaIdx >= 0) {
+            const uint32_t ipaIn = qcom_smp2p_in_value(&gSmp2p, ipaIdx);
+            const uint32_t prevOut = qcom_smp2p_out_value(&gSmp2p, gIpaSmp2pOut);
+            bool rung = false;
+            if (ipaIn & 1u) {
+                if (qcom_smp2p_update(&gSmp2p, gIpaSmp2pOut, 2u, 2u)) { kickSmp2p(); rung = true; }
+                if (qcom_smp2p_update(&gSmp2p, gIpaSmp2pOut, 1u, 1u)) { kickSmp2p(); rung = true; }
+            } else if (prevOut & 3u) {
+                if (qcom_smp2p_update(&gSmp2p, gIpaSmp2pOut, 1u, 0u)) { kickSmp2p(); rung = true; }
+                if (qcom_smp2p_update(&gSmp2p, gIpaSmp2pOut, 2u, 0u)) { kickSmp2p(); rung = true; }
+            }
+            const uint32_t curOut = qcom_smp2p_out_value(&gSmp2p, gIpaSmp2pOut);
+            if (!gIpaSmp2pSeen || ipaIn != gIpaSmp2pLastIn || curOut != prevOut || rung) {
+                gIpaSmp2pSeen = true;
+                gIpaSmp2pLastIn = ipaIn;
+                IOLog("[sdx70] SMP2P ipa in=%#x out=%#x\n", ipaIn, curOut);
+            }
+        }
+    }
 }
 
 static int waitSmp2pReady(const QcomSmem *smem, const QcomSmemPartition *mpssPart)
@@ -761,7 +792,7 @@ static int coldBootMpssAndIpa(const QcomSmem *smem, const QcomSmemPartition *mps
     if (rc) return rc;
     native_sdx70_boot_stats[0] = kBsRails;
 
-    /* 3. Allocate & publish SMP2P outbound item 0x1ac ("master-kernel") and enable IPCC signals. */
+    /* 3. Allocate & publish SMP2P outbound item 0x1ac ("master-kernel" + "ipa") and enable IPCC signals. */
     rc = allocSmemItem(smem, mpssPart, kSmp2pOutItem, QCOM_SMP2P_ITEM_BYTES);
     if (rc) return rc;
     uint32_t out_off = 0, out_sz = 0;
@@ -769,35 +800,63 @@ static int coldBootMpssAndIpa(const QcomSmem *smem, const QcomSmemPartition *mps
         return -ENOENT;
     qcom_smp2p_init_out(&gSmp2p, reinterpret_cast<volatile uint32_t *>(gSmemW.va + out_off), 0u, kSmemHostMpss);
     if (qcom_smp2p_add_entry(&gSmp2p, "master-kernel") < 0) return -EINVAL;
+    gIpaSmp2pOut = qcom_smp2p_add_entry(&gSmp2p, "ipa");
+    if (gIpaSmp2pOut < 0) return -EINVAL;
     wr(gIpccW, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(kIpccClientMpss, kIpccSigSmp2p));
     wr(gIpccW, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(kIpccClientMpss, kIpccSigGlink));
     wr(gIpccW, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP));
     kickSmp2p();
     native_sdx70_boot_stats[0] = kBsSmp2pIpcc;
 
-    /* 4. Load modem_dtb (PAS 0x26) header + segments before QMP load_state (Linux order). */
+    /* 4. Shut down any stale MPSS/DTB/IPA state, then bring up IPA firmware (PAS 0x0f) +
+     *    APPS SMMU/GSI/IPA v5.5 HW/SRAM tables BEFORE booting MPSS (matches sm8550.dtsi
+     *    qcom,gsi-loader="self" and SM8550 dataipa cold-boot ordering so PAS_SHUTDOWN/reset
+     *    and SRAM init never collide with a live MPSS EE1). */
     const uint32_t pasDtb = fuxi_modem_pas_id(FuxiModemPasImageDtb);
     const uint32_t pasModem = fuxi_modem_pas_id(FuxiModemPasImageModem);
     const uint32_t pasIpa = fuxi_modem_pas_id(FuxiModemPasImageIpa);
     (void)smcCall(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), pasModem, 0, 0, 0);
     (void)smcCall(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), pasDtb, 0, 0, 0);
+    (void)smcCall(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), pasIpa, 0, 0, 0);
 
+    int32_t tmp_x0 = 0;
+    gIpaFwLoaded = false;
+    if (!openSplitMdt(gIpaImg, "ipa_fws") &&
+        !authMdtHeader(gIpaImg, pasIpa, kIpaFwBase, FuxiModemLowMetaIpa, &tmp_x0) &&
+        !loadMdtSegments(gIpaImg, kIpaFwBase, kIpaFwSize) &&
+        !resetMdtPas(pasIpa, &tmp_x0)) {
+        gIpaFwLoaded = true;
+        native_sdx70_boot_stats[8] = tmp_x0;
+        native_sdx70_boot_stats[0] = kBsIpaFw;
+        if (native_ipa_complete[0]) {
+            const int ipa_rc = bringUpIpaStackV55();
+            if (ipa_rc) {
+                IOLog("[sdx70] IPA v5.5 bring-up failed diag=%d rc=%d\n", (int)gIpaFailDiag, ipa_rc);
+            }
+        }
+    } else {
+        native_sdx70_boot_stats[8] = tmp_x0 ? tmp_x0 : -1;
+        IOLog("[sdx70] IPA firmware load skipped/failed (x0=%d)\n", tmp_x0);
+    }
+    native_sdx70_boot_stats[13] = native_ipa_init[0] ? native_ipa_init[0] : gIpaFailDiag;
+
+    /* 5. Load modem_dtb (PAS 0x26) header + segments before QMP load_state (Linux order). */
     rc = openSplitMdt(gDtbImg, "modem_dtb");
     if (!rc) rc = openSplitMdt(gModemImg, "modem");
     if (rc) return rc;
-    int32_t tmp_x0 = 0;
+    tmp_x0 = 0;
     rc = authMdtHeader(gDtbImg, pasDtb, kMpssDtbBase, FuxiModemLowMetaDtb, &tmp_x0);
     native_sdx70_boot_stats[4] = tmp_x0;
     if (!rc) rc = loadMdtSegments(gDtbImg, kMpssDtbBase, kMpssDtbSize);
     if (rc) return rc;
     native_sdx70_boot_stats[0] = kBsDtbLoaded;
 
-    /* 5. Open AOSS QMP and send load_state: modem BEFORE AUTH_AND_RESET. */
+    /* 6. Open AOSS QMP and send load_state: modem BEFORE AUTH_AND_RESET. */
     rc = openAndSendQmpLoadState();
     if (rc) return rc;
     native_sdx70_boot_stats[0] = kBsQmp;
 
-    /* 6. AUTH_AND_RESET DTB (0x26), then load + AUTH_AND_RESET modem (4). */
+    /* 7. AUTH_AND_RESET DTB (0x26), then load + AUTH_AND_RESET modem (4). */
     rc = resetMdtPas(pasDtb, &tmp_x0);
     native_sdx70_boot_stats[5] = tmp_x0;
     if (rc) return rc;
@@ -811,24 +870,13 @@ static int coldBootMpssAndIpa(const QcomSmem *smem, const QcomSmemPartition *mps
     if (rc) return rc;
     native_sdx70_boot_stats[0] = kBsModemReset;
 
-    /* 7. Wait for MPSS SMP2P slave-kernel ready bit. */
+    /* 8. Wait for MPSS SMP2P slave-kernel ready bit (pollSmp2p also answers SMP2P "ipa" clock-query). */
     rc = waitSmp2pReady(smem, mpssPart);
     if (rc) return rc;
     native_sdx70_boot_stats[0] = kBsReady;
-    IOLog("[sdx70] MPSS ready (smp2p=%#x)\n", (unsigned)native_sdx70_boot_stats[10]);
-
-    /* 8. Load & AUTH_AND_RESET IPA firmware (PAS 0x0f -> 0x9b080000, 0x10000 B). */
-    (void)smcCall(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), pasIpa, 0, 0, 0);
-    if (!openSplitMdt(gIpaImg, "ipa_fws") &&
-        !authMdtHeader(gIpaImg, pasIpa, kIpaFwBase, FuxiModemLowMetaIpa, &tmp_x0) &&
-        !loadMdtSegments(gIpaImg, kIpaFwBase, kIpaFwSize) &&
-        !resetMdtPas(pasIpa, &tmp_x0)) {
-        native_sdx70_boot_stats[8] = tmp_x0;
-        native_sdx70_boot_stats[0] = kBsIpaFw;
-    } else {
-        native_sdx70_boot_stats[8] = tmp_x0 ? tmp_x0 : -1;
-        IOLog("[sdx70] IPA firmware load skipped/failed (x0=%d)\n", tmp_x0);
-    }
+    IOLog("[sdx70] MPSS ready (smp2p=%#x ipa_in=%#x ipa_out=%#x)\n",
+          (unsigned)native_sdx70_boot_stats[10], (unsigned)gIpaSmp2pLastIn,
+          (gIpaSmp2pOut >= 0) ? (unsigned)qcom_smp2p_out_value(&gSmp2p, gIpaSmp2pOut) : 0u);
     return 0;
 }
 
@@ -1322,15 +1370,20 @@ static int ipaClockTimers()
     return v[7] ? 0 : -EIO;
 }
 
-/* Program exact SM8550 IPA v5.5 QSB limits and 6-src / 7-dst resource group registers */
+/* Program exact SM8550 IPA v5.5 COMP_CFG, QSB limits, IDLE_INDICATION_CFG, ROUTE,
+ * and 6-src / 7-dst resource group registers (verified against Linux ipa_main.c & ipa_reg-v5.5.c). */
 static int ipaProgramResourcesV55()
 {
     if (!ipaConfig.va) return -EINVAL;
     auto *v = native_ipa_rsrc;
     v[0] = int32_t(rd(ipaConfig, QCOM_IPA_REG_SRC_RSRC_BASE));
     v[1] = int32_t(rd(ipaConfig, QCOM_IPA_REG_DST_RSRC_BASE));
+    const uint32_t comp = rd(ipaConfig, QCOM_IPA_REG_COMP_CFG);
+    wr(ipaConfig, QCOM_IPA_REG_COMP_CFG, comp | QCOM_IPA_COMP_CFG_GSI_INORDER_DIS);
     wr(ipaConfig, QCOM_IPA_REG_QSB_MAX_WRITES, QCOM_IPA_V55_QSB_MAX_WRITES);
     wr(ipaConfig, QCOM_IPA_REG_QSB_MAX_READS, QCOM_IPA_V55_QSB_MAX_READS);
+    wr(ipaConfig, QCOM_IPA_REG_IDLE_INDICATION_CFG, QCOM_IPA_V55_IDLE_DEBOUNCE_THRESH);
+    wr(ipaConfig, QCOM_IPA_REG_ROUTE, QCOM_IPA_V55_ROUTE_DEFAULT);
 
     for (unsigned t = 0; t < QCOM_IPA_V55_SRC_RSRC_TYPES; ++t) {
         for (unsigned w = 0; w < QCOM_IPA_V55_SRC_RSRC_WORDS; ++w) {
@@ -1607,7 +1660,7 @@ static int initIpaTables(uint32_t flavor, uint32_t shared)
 static int bringUpIpaStackV55()
 {
     uint32_t gsi_status = 0;
-    if (native_sdx70_boot_stats[0] >= kBsIpaFw &&
+    if (gIpaFwLoaded &&
         mapWindow(ipaGsi, QCOM_IPA_V55_GSI_BASE, QCOM_IPA_V55_GSI_SIZE)) {
         gsi_status = rd(ipaGsi, QcomGsiStatus);
         native_sdx70_boot_stats[14] = int32_t(gsi_status);
@@ -2500,7 +2553,8 @@ static void mpssWorkerMain(void *, wait_result_t)
     if (native_ipa_complete[0])
         (void)prepareIpaSmemItem(&smem, &mpssPart, nullptr, nullptr);
 
-    /* 3. Cold-boot SM8550 MPSS (DSM/RMTFS assign, RPMh/BCM votes, SMP2P/IPCC, DTB, QMP, MPSS, IPA fw) */
+    /* 3. Cold-boot SM8550 IPA v5.5 + MPSS (DSM/RMTFS assign, RPMh/BCM votes, SMP2P/IPCC,
+     *    IPA fw + APPS SMMU/GSI/SRAM bring-up BEFORE DTB, QMP, MPSS). */
     const int boot_rc = coldBootMpssAndIpa(&smem, &mpssPart);
     if (boot_rc) {
         native_sdx70_boot_stats[1] = boot_rc;
@@ -2508,14 +2562,6 @@ static void mpssWorkerMain(void *, wait_result_t)
         IOLog("[sdx70] MPSS cold boot stopped at stage=%d rc=%d\n",
               (int)native_sdx70_boot_stats[0], boot_rc);
         return;
-    }
-
-    /* 4. Bring up APPS SMMU 4K (SID 0x4a0) + GSI 3.0 rings + IPA v5.5 CMD_TX NOP + SRAM tables */
-    if (native_ipa_complete[0]) {
-        const int ipa_rc = bringUpIpaStackV55();
-        if (ipa_rc) {
-            IOLog("[sdx70] IPA v5.5 bring-up failed diag=%d rc=%d\n", (int)gIpaFailDiag, ipa_rc);
-        }
     }
     native_sdx70_boot_stats[13] = native_ipa_init[0] ? native_ipa_init[0] : gIpaFailDiag;
 

@@ -188,37 +188,46 @@ static void test_ipa_v55(void)
     CHECK(!qcom_ipa_v55_flavor_valid(0xffffffffu, sm8550_shared));
     CHECK(!qcom_ipa_v55_flavor_valid(sm8550_flavor, 0x0100u));
 
-    /* SRAM canaries including 0x29b8 and 0x2cd0 */
+    /* SRAM canaries (must NOT clobber IPA_MEM_STATS_TETHERING at 0x2910..0x2cd0) */
     uint32_t *sram = (uint32_t *)calloc(QCOM_IPA_V55_SHARED_SIZE / 4u, 4u);
     CHECK(sram != NULL);
     CHECK(qcom_ipa_v55_sram_guards(sram, QCOM_IPA_V55_SHARED_SIZE, sm8550_flavor, sm8550_shared, 1) == 0);
+    CHECK(sram[QCOM_IPA_SRAM_AP_V4_FILTER / 4u - 1u] == 0u && sram[QCOM_IPA_SRAM_AP_V4_FILTER / 4u - 2u] == 0u);
     CHECK(qcom_ipa_v55_sram_guards(sram, QCOM_IPA_V55_SHARED_SIZE, sm8550_flavor, sm8550_shared, 0) == 0);
     sram[QCOM_IPA_SRAM_STATS_FR / 4u - 1u] = 0x12345678u;
     CHECK(qcom_ipa_v55_sram_guards(sram, QCOM_IPA_V55_SHARED_SIZE, sm8550_flavor, sm8550_shared, 0) > 0);
     free(sram);
 
-    /* GSI 3.0 EE0 rings: CMD_TX(12,14), LAN_RX(13,16), WAN_TX(11,2), WAN_RX(1,23) */
+    /* SM8550 IPA v5.5 HW init register constants (ipa_reg-v5.5.c & ipa_data-v5.5.c) */
+    CHECK(QCOM_IPA_V55_QSB_MAX_READS == 0x8cu);
+    CHECK(QCOM_IPA_COMP_CFG_GSI_INORDER_DIS == 0x180u);
+    CHECK(QCOM_IPA_V55_IDLE_DEBOUNCE_THRESH == 256u);
+    CHECK(QCOM_IPA_V55_ROUTE_DEFAULT == 0x1010u);
+
+    /* GSI 3.0 EE0 rings: CMD_TX(12,14), LAN_RX(13,16), WAN_TX(11,2), WAN_RX(1,24) */
     struct QcomGsiRing rings[4];
     for (unsigned i = 0; i < 4u; ++i)
         CHECK(qcom_gsi_ring(&rings[i], i, 32u, 32u, MwArena) == 0);
     CHECK(rings[0].channel == 12u && rings[0].endpoint == 14u && rings[0].tx == 1u);
     CHECK(rings[1].channel == 13u && rings[1].endpoint == 16u && rings[1].tx == 0u);
     CHECK(rings[2].channel == 11u && rings[2].endpoint == 2u  && rings[2].tx == 1u);
-    CHECK(rings[3].channel == 1u  && rings[3].endpoint == 23u && rings[3].tx == 0u);
+    CHECK(rings[3].channel == 1u  && rings[3].endpoint == 24u && rings[3].tx == 0u);
+    CHECK(QCOM_IPA_V55_EP_MODEM_AP_RX == 22u && QCOM_IPA_V55_EP_WAN_RX == 24u);
 
-    /* IPA v5.5 INIT_DRIVER QMI message TLVs */
+    /* IPA v5.5 INIT_DRIVER QMI message TLVs (cold boot omits TLV 0x18 is_ssr_bootup) */
     uint8_t qmi[256];
     const size_t n = qcom_ipa_v55_init_request(qmi, sizeof(qmi), 1u, sm8550_flavor, sm8550_shared,
                                                CI_PLATFORM_MSM_ANDROID, QCOM_IPA_V55_SMEM_SIZE,
                                                QCOM_IPA_V55_SMEM_BASE + 0x10000u);
-    CHECK(n == QCOM_IPA_V55_INIT_REQ_LEN && n == 193u);
+    CHECK(n == QCOM_IPA_V55_INIT_REQ_LEN && n == 189u);
     struct ci_msg m;
     CHECK(ci_parse(qmi, n, &m) && m.id == CI_INIT_DRIVER && m.type == CI_QMI_REQUEST);
     uint16_t tlen = 0;
     const uint8_t *v4r = ci_find(&m, 0x12u, &tlen);
     CHECK(v4r && tlen == 8u && ci_le32(v4r) == QCOM_IPA_SRAM_V4_ROUTE && ci_le32(v4r + 4) == 10u);
-    const uint8_t *uc = ci_find(&m, 0x18u, &tlen);
-    CHECK(uc && tlen == 1u && uc[0] == 0u);
+    const uint8_t *ctrl_ep = ci_find(&m, 0x17u, &tlen);
+    CHECK(ctrl_ep && tlen == 4u && ci_le32(ctrl_ep) == 24u);
+    CHECK(ci_find(&m, 0x18u, &tlen) == NULL);
     const uint8_t *drop_base = ci_find(&m, 0x21u, &tlen);
     CHECK(drop_base && tlen == 4u && ci_le32(drop_base) == QCOM_IPA_SRAM_STATS_DROP && ci_le32(drop_base) == 0x3870u);
     const uint8_t *drop_sz = ci_find(&m, 0x22u, &tlen);
@@ -528,8 +537,8 @@ static void test_bootstage_and_radio_peers(void)
     CHECK(xigua_baseband_boot_power_gate_update(0u, 1u, 0u, 0u, 1u, &power_gated) == 1u && power_gated == 1u);
     CHECK(xigua_baseband_boot_power_gate_update(1u, 0u, 1u, 0u, 0u, &power_gated) == 1u && power_gated == 0u);
 
-    /* Post-IPA DPM/WDA gating & re-negotiation + SM8550 endpoint 23 + MarbleCellReport BBFW telemetry layout */
-    CHECK(QCOM_BASEBAND_MODEM_TX_ENDPOINT == 23u);
+    /* Post-IPA DPM/WDA gating & re-negotiation + SM8550 endpoint 24 + MarbleCellReport BBFW telemetry layout */
+    CHECK(QCOM_BASEBAND_MODEM_TX_ENDPOINT == 24u);
     CHECK(sizeof(struct MarbleCellReport) == MARBLE_NET_REPORT_TOTAL_WORDS * sizeof(int32_t));
     CHECK(MARBLE_NET_REPORT_BASE_WORDS == 32u && MARBLE_NET_REPORT_TOTAL_WORDS == 40u);
     /* Defer DPM/WDA while IPA INIT_DRIVER is in flight (stages 1..4) */

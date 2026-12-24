@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define QCOM_IPA_V55_INIT_REQ_LEN 193u
+#define QCOM_IPA_V55_INIT_REQ_LEN 189u
 
 static inline size_t qcom_ipa_v55_init_request(uint8_t *out, size_t room, uint16_t txn,
                                                uint32_t flavor, uint32_t shared,
@@ -40,9 +40,8 @@ static inline size_t qcom_ipa_v55_init_request(uint8_t *out, size_t room, uint16
     ci_tlv_u32(&b, 0x15, QCOM_IPA_SRAM_V6_FILTER);
     ci_tlv_pair(&b, 0x16, QCOM_IPA_SRAM_MODEM, QCOM_IPA_SRAM_MODEM_SZ);
     ci_tlv_u32(&b, 0x17, QCOM_IPA_V55_EP_WAN_RX);
-    /* TLV 0x18 (is_ssr_bootup / skip_uc_load, u8): 0 on initial cold boot (verified in
-     * Linux ipa_qmi_msg.c and SM8550 dataipa ipa_qmi_service_v01.c). */
-    ci_tlv_u8(&b, 0x18, 0u);
+    /* Omit TLV 0x18 (is_ssr_bootup / skip_uc_load) on initial cold boot, matching
+     * official SM8550 dataipa ipa_qmi_service.c (sent only on SSR when uC is already loaded). */
     ci_tlv_pair(&b, 0x19, QCOM_IPA_SRAM_MODEM_PROC_CTX,
                 QCOM_IPA_SRAM_MODEM_PROC_CTX + QCOM_IPA_SRAM_MODEM_PROC_CTX_SZ - 1u);
     ci_tlv_pair(&b, 0x1b, QCOM_IPA_SRAM_V4_ROUTE_HASHED, route_end);

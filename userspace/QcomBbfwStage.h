@@ -51,6 +51,20 @@ static inline uint32_t qcom_bbfw_le32(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static inline int qcom_bbfw_ensure_dir(const char *path, mode_t mode)
+{
+    struct stat st;
+    if (stat(path, &st) == 0)
+        return S_ISDIR(st.st_mode) ? 0 : -ENOTDIR;
+    if (mkdir(path, mode) == 0)
+        return 0;
+    const int err = errno;
+    if ((err == EEXIST || err == EROFS || err == EACCES) &&
+        stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+        return 0;
+    return -err;
+}
+
 static inline int qcom_bbfw_mkdir_p(const char *path, mode_t mode)
 {
     char tmp[512];
@@ -61,12 +75,12 @@ static inline int qcom_bbfw_mkdir_p(const char *path, mode_t mode)
     for (size_t i = 1u; i < len; ++i) {
         if (tmp[i] == '/') {
             tmp[i] = '\0';
-            if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -errno;
+            const int rc = qcom_bbfw_ensure_dir(tmp, mode);
+            if (rc != 0) return rc;
             tmp[i] = '/';
         }
     }
-    if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -errno;
-    return 0;
+    return qcom_bbfw_ensure_dir(tmp, mode);
 }
 
 static inline int qcom_bbfw_safe_entry_name(const char *name, size_t len)
