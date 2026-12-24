@@ -69,6 +69,12 @@ struct QcomSdx70Diag {
     uint32_t uim_tx;
     uint32_t uim_rx;
 
+    uint32_t uim_prov_tx;
+    uint32_t uim_prov_rx;
+    int32_t uim_prov_rc;
+    int32_t uim_prov_slot;
+    int32_t uim_prov_mode;
+
     int32_t online_attempts;
     int32_t online_last_rc;
     uint8_t ipa_notify_ready;
@@ -119,6 +125,9 @@ static inline void qcom_sdx70_diag_init(struct QcomSdx70Diag *d)
     d->dms_rc = -1;
     d->uim_rc = -1;
     d->slot_rc = -1;
+    d->uim_prov_rc = -1;
+    d->uim_prov_slot = 0;
+    d->uim_prov_mode = -1;
 }
 
 static inline int qcom_sdx70_diag_streq(const char *a, const char *b)
@@ -261,6 +270,27 @@ static inline void qcom_sdx70_diag_set_slots(struct QcomSdx70Diag *d,
     d->slot_presence[1] = p1; d->slot_active[1] = a1; d->slot_logical[1] = l1;
     d->route[0] = r0; d->route[1] = r1;
     d->slot_rc = rc;
+}
+
+static inline void qcom_sdx70_diag_record_uim_prov_tx(struct QcomSdx70Diag *d,
+                                                      uint32_t slot1, int32_t mode, int32_t rc)
+{
+    if (!d) return;
+    d->uim_prov_tx++;
+    d->uim_prov_slot = (int32_t)slot1;
+    d->uim_prov_mode = mode;
+    d->uim_prov_rc = rc;
+    d->dirty = 1u;
+}
+
+static inline void qcom_sdx70_diag_record_uim_prov_result(struct QcomSdx70Diag *d,
+                                                          uint32_t slot1, int32_t rc, int received)
+{
+    if (!d) return;
+    if (received) d->uim_prov_rx++;
+    d->uim_prov_slot = (int32_t)slot1;
+    d->uim_prov_rc = rc;
+    d->dirty = 1u;
 }
 
 /* External bridge implemented in commcenter/coachz_baseband.cpp. */

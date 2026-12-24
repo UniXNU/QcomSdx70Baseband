@@ -405,6 +405,7 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
 extern "C" { volatile uint32_t native_xigua_voice_host[2][12]; }
 #include "MarbleVoiceBindings.inc"
 #include "MarblePdc.inc"
+#include "CommCenterUimRecovery.inc"
 static void bb_sim_request(const struct cbq_result &r, const uint8_t *sdu);
 
 // A request for the modem, with the data port named as this modem has it.
@@ -444,6 +445,7 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
   if (!f.len) {
     if (bb_queue_tx(r.local_port, r.node, r.port, sdu, r.len)) {
       bb_sim_request(r, sdu);
+      bb_uim_recovery_request(r, sdu);
       bb_voice_bind_sent(r, sdu, sdu);
     }
     return;
@@ -475,6 +477,7 @@ static void bb_esim_step(void)
       const cbq_result request = {CBQ_TO_MODEM, held.len, held.node, held.port, held.local_port,
                                   client.channel, client.service, client.cid};
       bb_sim_request(request, held.data);
+      bb_uim_recovery_request(request, held.data);
       bb_pending_add(held);
     } else IOFreeData(held.data, held.len);
     bb_uim_head = (bb_uim_head + 1) % BB_TX; bb_uim_count--;
@@ -1655,7 +1658,8 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
   const struct cbq_result r = cbq_from_modem(&bb_qmux, dst_port, src_node, static_cast<const uint8_t *>(body), size, bb_out, BB_FRAME_MAX);
   if (r.kind == CBQ_TO_HOST && r.channel == CBQ_INTERNAL) {
     bb_trace("int-rx", 0, r.service, r.cid, static_cast<const uint8_t *>(body), size);
-    if (mcReadReply(r,src_node,src_port,static_cast<const uint8_t *>(body),size) ||
+    if (bb_uim_recovery_reply(r,src_node,src_port,static_cast<const uint8_t *>(body),size) ||
+        mcReadReply(r,src_node,src_port,static_cast<const uint8_t *>(body),size) ||
         mdReply(r,src_port,static_cast<const uint8_t *>(body),size) ||
         maReply(r,static_cast<const uint8_t *>(body),size) ||
         bb_nas_state_reply(r,src_node,src_port,static_cast<const uint8_t *>(body),size) ||
@@ -1674,6 +1678,7 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
     if (r.service == CBD_SVC_WDS) bb_pdp_note(dst_port, r.cid, r.channel, static_cast<const uint8_t *>(body), size);
     mdObserve(r,src_port,static_cast<const uint8_t *>(body),size);
     mpObserve(r,src_port,static_cast<const uint8_t *>(body),size);
+    bb_uim_recovery_observe(r,src_node,src_port,static_cast<const uint8_t *>(body),size);
     bb_voice_status_reply(r,src_node,src_port,bb_out+CBQ_HDR,size);
     // A temporary eUICC card-status indication is not the restored logical SIM.
     const uint8_t *sdu = static_cast<const uint8_t *>(body);
@@ -1690,6 +1695,7 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
     const uint8_t *view=fixed?bb_fix:sdu;
     uint32_t bytes=fixed?fixed:size;
     if (r.service==CBE_SVC_UIM) {
+      bb_uim_recovery_card(view,bytes);
       const uint32_t out=mcUsimView(view,bytes,bb_csim_fix,sizeof bb_csim_fix);
       if (out) { view=bb_csim_fix; bytes=out; }
     }
@@ -1713,6 +1719,7 @@ extern "C" void coachz_baseband_poll(void)
   IOLockLock(bb_lock);
   const unsigned reset_message=maPoll();
   if (bb_native_control.epoch) { marble_control_poll(); marbleNasPoll(); mcPoll(); mcReadPoll(); marble_data_poll(); marbleWdsPoll(); mtPoll(); }
+  bb_uim_recovery_poll();
   if (native_xigua_voice2[0]) mvPoll();
   const unsigned boot_message=maBootEvent(bb_native_boot_event());
   IOService *reset_service=bb_baseband_service;
@@ -1830,7 +1837,7 @@ extern "C" void coachz_baseband_publish_diag(const struct QcomSdx70Diag *d)
   IOLockUnlock(bb_lock);
   if (!svc) return;
 
-  OSDictionary *dict = OSDictionary::withCapacity(24);
+  OSDictionary *dict = OSDictionary::withCapacity(28);
   if (!dict) {
     svc->release();
     return;
@@ -1878,6 +1885,11 @@ extern "C" void coachz_baseband_publish_diag(const struct QcomSdx70Diag *d)
   snprintf(buf, sizeof(buf), "ok=%u bad=%u tx=%u rx=%u",
            d->uim_ok, d->uim_bad, d->uim_tx, d->uim_rx);
   bb_diag_set_str(dict, "uim_counts", buf);
+
+  snprintf(buf, sizeof(buf), "tx=%u rx=%u slot=%d mode=%d rc=%d",
+           d->uim_prov_tx, d->uim_prov_rx, (int)d->uim_prov_slot,
+           (int)d->uim_prov_mode, (int)d->uim_prov_rc);
+  bb_diag_set_str(dict, "uim_prov", buf);
 
   snprintf(buf, sizeof(buf), "dms=%u/%u uim=%u/%u",
            d->dms_tx, d->dms_rx, d->uim_tx, d->uim_rx);
