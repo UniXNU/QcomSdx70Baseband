@@ -154,13 +154,17 @@ static bool readChosenBbfwIdentity(char manifestHexOut[97], uint32_t &boardIdOut
     return haveManifest;
 }
 
-static bool pidIsRunningCommCenter(pid_t pid) {
+static bool isBasebandRespawnTarget(const char *comm) {
+    return comm && (strcmp(comm, "CommCenter") == 0 || strcmp(comm, "abm-helper") == 0);
+}
+
+static bool pidIsRunningTarget(pid_t pid) {
     if (pid <= 1) return false;
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
     struct kinfo_proc kp = {};
     size_t size = sizeof(kp);
     if (sysctl(mib, 4u, &kp, &size, nullptr, 0u) != 0 || size < sizeof(kp)) return false;
-    return kp.kp_proc.p_pid == pid && strcmp(kp.kp_proc.p_comm, "CommCenter") == 0 &&
+    return kp.kp_proc.p_pid == pid && isBasebandRespawnTarget(kp.kp_proc.p_comm) &&
            kp.kp_proc.p_stat != SZOMB;
 }
 
@@ -171,14 +175,17 @@ static void restartCommCenterIfRunning() {
     size += sizeof(struct kinfo_proc) * 16u;
     auto *procs = static_cast<struct kinfo_proc *>(malloc(size));
     if (!procs) return;
-    pid_t pids[8] = {};
+    pid_t pids[16] = {};
+    char names[16][MAXCOMLEN + 1] = {};
     size_t pidCount = 0;
     if (sysctl(mib, 3u, procs, &size, nullptr, 0u) == 0) {
         const size_t count = size / sizeof(struct kinfo_proc);
-        for (size_t i = 0; i < count && pidCount < 8u; ++i) {
-            if (strcmp(procs[i].kp_proc.p_comm, "CommCenter") == 0 &&
+        for (size_t i = 0; i < count && pidCount < 16u; ++i) {
+            if (isBasebandRespawnTarget(procs[i].kp_proc.p_comm) &&
                 procs[i].kp_proc.p_pid > 1 && procs[i].kp_proc.p_stat != SZOMB) {
-                pids[pidCount++] = procs[i].kp_proc.p_pid;
+                pids[pidCount] = procs[i].kp_proc.p_pid;
+                strlcpy(names[pidCount], procs[i].kp_proc.p_comm, sizeof(names[pidCount]));
+                ++pidCount;
             }
         }
     }
@@ -188,8 +195,8 @@ static void restartCommCenterIfRunning() {
     for (size_t i = 0; i < pidCount; ++i) {
         char msg[160];
         snprintf(msg, sizeof(msg),
-                 "[qcom-cellular] sending SIGTERM to CommCenter[%d] after Preboot bbfw staging\n",
-                 (int)pids[i]);
+                 "[qcom-cellular] sending SIGTERM to %s[%d] after Preboot bbfw staging\n",
+                 names[i], (int)pids[i]);
         logLine(msg);
         (void)kill(pids[i], SIGTERM);
     }
@@ -198,7 +205,7 @@ static void restartCommCenterIfRunning() {
     for (unsigned poll = 0; poll < 40u; ++poll) {
         bool anyAlive = false;
         for (size_t i = 0; i < pidCount; ++i) {
-            if (pidIsRunningCommCenter(pids[i])) {
+            if (pidIsRunningTarget(pids[i])) {
                 anyAlive = true;
                 break;
             }
@@ -208,11 +215,11 @@ static void restartCommCenterIfRunning() {
     }
 
     for (size_t i = 0; i < pidCount; ++i) {
-        if (pidIsRunningCommCenter(pids[i])) {
+        if (pidIsRunningTarget(pids[i])) {
             char msg[160];
             snprintf(msg, sizeof(msg),
-                     "[qcom-cellular] escalating SIGKILL to CommCenter[%d] for Preboot respawn\n",
-                     (int)pids[i]);
+                     "[qcom-cellular] escalating SIGKILL to %s[%d] for Preboot respawn\n",
+                     names[i], (int)pids[i]);
             logLine(msg);
             (void)kill(pids[i], SIGKILL);
         }
