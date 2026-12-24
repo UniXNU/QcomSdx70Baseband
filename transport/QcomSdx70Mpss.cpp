@@ -66,6 +66,7 @@
 #include "../commcenter/MarbleSimSlots.h"
 #include "../commcenter/MarbleRadioStatus.h"
 #include "../commcenter/MarbleCellularService.h"
+#include "../commcenter/QcomSdx70Diag.h"
 #include "../ims/XiguaImsDcmActivation.h"
 
 #ifndef QCOM_QRTR_DATA
@@ -317,6 +318,7 @@ static struct qrtr_state gQrtr;
 static struct qcom_rmtfs_state gRmtfs;
 static struct qcom_tftp_state gTftp;
 static struct qcom_sdx70_tftp_ops gTftpWrappedOps;
+static struct QcomSdx70Diag gDiag;
 static unsigned gTftpStatLogs;
 static unsigned gDmsDiagLogs, gUimDiagLogs, gSlotDiagLogs, gOnlineSkipLogs;
 static uint32_t gDmsDiagKey, gUimDiagKey[3], gSlotDiagKey;
@@ -1982,8 +1984,73 @@ static void updateImsDcmReady()
 }
 
 /* Radio status queries (DMS=2, UIM=11, NAS=3, WDS=1) & UIM/SIM/online state */
-static void logUimSample(const QmStatus &u)
+static void syncDiagAndPublish(bool force)
 {
+    gDiag.dms_mode = native_radio_status[0][3];
+    gDiag.dms_off_reason = native_radio_status[0][4];
+    gDiag.dms_hw_restricted = native_radio_status[0][5];
+    gDiag.dms_rc = native_radio_status[0][2];
+    gDiag.uim_rc = native_radio_status[1][2];
+    gDiag.uim_ok = uint32_t(native_xigua_uim[0] >= 0 ? native_xigua_uim[0] : 0);
+    gDiag.uim_bad = uint32_t(native_xigua_uim[1] >= 0 ? native_xigua_uim[1] : 0);
+    gDiag.dms_tx = uint32_t(native_radio_status[0][0] >= 0 ? native_radio_status[0][0] : 0);
+    gDiag.dms_rx = uint32_t(native_radio_status[0][1] >= 0 ? native_radio_status[0][1] : 0);
+    gDiag.uim_tx = uint32_t(native_radio_status[1][0] >= 0 ? native_radio_status[1][0] : 0);
+    gDiag.uim_rx = uint32_t(native_radio_status[1][1] >= 0 ? native_radio_status[1][1] : 0);
+    gDiag.online_enabled = native_radio_online[0] ? 1u : 0u;
+    gDiag.online_attempts = native_radio_online[1];
+    gDiag.online_last_rc = native_radio_online[2];
+    gDiag.ipa_notify_ready = native_ipa_notify[7] ? 1u : 0u;
+    gDiag.admitted = xiguaAdmitted ? 1u : 0u;
+    gDiag.powered = native_xigua_control[10] ? 1u : 0u;
+    gDiag.abp_reset = native_xigua_control[11] ? 1u : 0u;
+    gDiag.radio_seconds = radioSeconds;
+    gDiag.uim_ready_any = uint8_t(native_xigua_uim[2] ? 1u : 0u);
+    gDiag.uim_ready_pri = uint8_t(native_xigua_uim[3] ? 1u : 0u);
+    gDiag.uim_ready_sec = uint8_t(native_xigua_uim[4] ? 1u : 0u);
+    gDiag.secondary_only = msSecondaryOnly(ms.sockets, ms.cards, native_xigua_uim, native_xigua_nas2[0]) ? 1u : 0u;
+    gDiag.sim_ready_mask = ms.cards.readyMask;
+    if (!gBasebandConfigured) return;
+    if (!force && !gDiag.dirty) return;
+    gDiag.dirty = 0u;
+    coachz_baseband_publish_diag(&gDiag);
+}
+
+static void logUimSample(const QmStatus &u, const MarbleUsimView &view)
+{
+    struct QcomSdx70DiagCard cards[2];
+    for (unsigned i = 0; i < 2u; ++i) {
+        qcom_sdx70_diag_clear_card(&cards[i]);
+        if (i < u.cards) {
+            cards[i].card_state = int32_t(u.card_state[i]);
+            cards[i].error_code = int32_t(u.card_error[i]);
+            cards[i].num_apps = int32_t(u.application_count[i]);
+            cards[i].upin_state = int32_t(view.upin[i]);
+            if (view.count[i]) cards[i].pin1_state = int32_t(view.pin[i]);
+            if (u.application_count[i] > 0u) {
+                cards[i].app0_type = int32_t(u.application_type[i][0]);
+                cards[i].app0_state = int32_t(u.application_state[i][0]);
+            }
+            if (u.application_count[i] > 1u) {
+                cards[i].app1_type = int32_t(u.application_type[i][1]);
+                cards[i].app1_state = int32_t(u.application_state[i][1]);
+            }
+        }
+        cards[i].sim_state = int32_t(ms.cards.line[i].state);
+        cards[i].sim_sub = int32_t(ms.cards.line[i].subscription);
+    }
+    const bool secondary = msSecondaryOnly(ms.sockets, ms.cards, native_xigua_uim, native_xigua_nas2[0]);
+    qcom_sdx70_diag_set_uim(&gDiag, u.cards,
+                            u.provisioning_index[0], u.provisioning_index[2],
+                            u.provisioning_index[1], u.provisioning_index[3],
+                            cards,
+                            uint8_t(native_xigua_uim[2] ? 1u : 0u),
+                            uint8_t(native_xigua_uim[3] ? 1u : 0u),
+                            uint8_t(native_xigua_uim[4] ? 1u : 0u),
+                            uint8_t(secondary ? 1u : 0u),
+                            ms.cards.readyMask);
+    syncDiagAndPublish(false);
+
     const uint32_t gw0 = u.provisioning_index[0], gw1 = u.provisioning_index[2];
     const uint32_t k0 = (uint32_t(u.cards) << 24) | (uint32_t(u.card_state[0]) << 16) |
                         (uint32_t(u.card_error[0]) << 8) | uint32_t(u.application_count[0]);
@@ -1997,10 +2064,11 @@ static void logUimSample(const QmStatus &u)
     if (gUimDiagLogs >= 16u) return;
     gUimDiagKey[0] = k0; gUimDiagKey[1] = k1; gUimDiagKey[2] = k2;
     ++gUimDiagLogs;
-    IOLog("[sdx70] UIM cards=%u gw=0x%x/0x%x c0=%d/%d/%d/%d/%d c1=%d/%d/%d/%d/%d rdy=%d/%d/%d\n",
+    IOLog("[sdx70] UIM cards=%u gw=0x%x/0x%x c0=%d/%d/%d/%d/%d a0=%d/%d c1=%d/%d/%d/%d/%d rdy=%d/%d/%d\n",
           u.cards, gw0, gw1,
           (int)native_xigua_uim[5], int(u.card_error[0]), int(u.application_count[0]),
           (int)native_xigua_uim[6], (int)native_xigua_uim[7],
+          (int)cards[0].app0_type, (int)cards[0].app0_state,
           (int)native_xigua_uim[8], int(u.card_error[1]), int(u.application_count[1]),
           (int)native_xigua_uim[9], (int)native_xigua_uim[10],
           (int)native_xigua_uim[2], (int)native_xigua_uim[3], (int)native_xigua_uim[4]);
@@ -2008,6 +2076,8 @@ static void logUimSample(const QmStatus &u)
 
 static void logOnlineSkip(const char *reason)
 {
+    qcom_sdx70_diag_record_skip(&gDiag, reason);
+    syncDiagAndPublish(false);
     if (!reason || reason == gOnlineSkipLast || gOnlineSkipLogs >= 16u) return;
     gOnlineSkipLast = reason;
     ++gOnlineSkipLogs;
@@ -2027,11 +2097,13 @@ static void sampleUim(const uint8_t *p, unsigned n)
     if (!marble_uim_view(p, n, &u, &view)) {
         v[1] = v[1] + 1;
         msDropCards();
+        gDiag.dirty = 1u;
+        syncDiagAndPublish(false);
         return;
     }
     msSample(u);
     mrSample(u, view);
-    logUimSample(u);
+    logUimSample(u, view);
 }
 
 static void tryRadioOnline()
@@ -2059,7 +2131,11 @@ static void tryRadioOnline()
     if (native_xigua_control[11]) { logOnlineSkip("abp_reset"); return; }
     if (gRmtfs.opens < 2u || !gRmtfs.reads) { logOnlineSkip("rmtfs_wait"); return; }
     const unsigned attempt = unsigned(native_radio_online[1]);
-    if (attempt >= 4u) return;
+    if (attempt >= 4u) {
+        qcom_sdx70_diag_record_skip(&gDiag, "attempt_cap");
+        syncDiagAndPublish(false);
+        return;
+    }
     const uint8_t request[] = { 0, uint8_t(attempt + 1u), 0, 0x2e, 0, 4, 0, 1, 1, 0, 0 };
     onlinePeer = radioPeers[0];
     onlinePeer.txn = uint16_t(attempt + 1u);
@@ -2074,11 +2150,14 @@ static void tryRadioOnline()
         onlinePeer.waiting = false;
         native_radio_attempts[2u * attempt + 1u] = -4;
         native_radio_online[2] = -4;
+        qcom_sdx70_diag_record_skip(&gDiag, "tx_failed");
         IOLog("[sdx70] radio online tx failed attempt=%u rc=%d\n", attempt + 1u, rc);
     } else {
+        qcom_sdx70_diag_record_skip(&gDiag, "tx_sent");
         IOLog("[sdx70] radio online tx attempt=%u txn=%u sec=%u secondary=%u\n",
               attempt + 1u, unsigned(onlinePeer.txn), radioSeconds, secondary ? 1u : 0u);
     }
+    syncDiagAndPublish(false);
 }
 
 static void queryRadio(bool uimOnly)
@@ -2142,6 +2221,8 @@ static void radioResponse(unsigned i, uint32_t node, uint32_t port, const uint8_
 static int tftpStatLogged(void *ctx, const char *relPath, uint32_t *sizeOut)
 {
     const int rc = gCfg.tftp.stat_file ? gCfg.tftp.stat_file(ctx, relPath, sizeOut) : -ENOENT;
+    qcom_sdx70_diag_record_tftp_stat(&gDiag, relPath, rc);
+    syncDiagAndPublish(false);
     if (gTftpStatLogs < 24u) {
         ++gTftpStatLogs;
         if (rc == 0)
@@ -2569,6 +2650,11 @@ static void onQrtrData(void *, uint32_t dst_port, uint32_t src_node, uint32_t sr
         msReply(src_node, src_port, body, len);
         if (before != native_xigua_sim_slots[2]) {
             const uint32_t r0 = msRoute(ms.sockets, ms.cards, 0), r1 = msRoute(ms.sockets, ms.cards, 1);
+            qcom_sdx70_diag_set_slots(&gDiag, ms.sockets.count,
+                                      ms.sockets.slot[0].presence, ms.sockets.slot[0].active, ms.sockets.slot[0].logical,
+                                      ms.sockets.slot[1].presence, ms.sockets.slot[1].active, ms.sockets.slot[1].logical,
+                                      uint16_t(r0), uint16_t(r1), int32_t(native_xigua_sim_slots[3]));
+            syncDiagAndPublish(false);
             const uint32_t k = (uint32_t(ms.sockets.count) << 28) |
                                (uint32_t(ms.sockets.slot[0].presence) << 24) |
                                (uint32_t(ms.sockets.slot[0].active) << 22) |
@@ -2764,6 +2850,7 @@ static void mpssWorkerMain(void *, wait_result_t)
     native_sdx70_boot_stats[0] = kBsMapped;
 
     qcom_rmtfs_init(&gRmtfs, &gCfg.rmtfs);
+    qcom_sdx70_diag_init(&gDiag);
     gTftpWrappedOps = gCfg.tftp;
     gTftpWrappedOps.stat_file = tftpStatLogged;
     qcom_tftp_init(&gTftp, &gTftpWrappedOps, tftpSendBridge, nullptr);
@@ -2888,7 +2975,10 @@ static void mpssWorkerMain(void *, wait_result_t)
             if (native_ipa_ap[0] == 6 && !native_ipa_ap[12]) (void)observeIpaAp();
             if (native_ipa_cmd[0] >= 6 && radioSeconds <= 180u) ipaCommandSnapshot();
             queryRadio(false);
-            if (gBasebandConfigured) coachz_baseband_report(radioSeconds);
+            if (gBasebandConfigured) {
+                coachz_baseband_report(radioSeconds);
+                syncDiagAndPublish(true);
+            }
         } else if (earlySamples < 16u && radioPeers[1].port &&
                    (!native_xigua_uim[2] || msTransition())) {
             if (nowMs - lastUimMs >= 2000ull && elapsed < 8000ull) {

@@ -14,9 +14,15 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
+
+#include "QcomSdx70Diag.h"
 
 #include "coachz_bb_qmux.h"
 #include "MarbleHostFrames.h"
@@ -1786,6 +1792,123 @@ extern "C" void coachz_baseband_report(unsigned second)
              ch->reads_waiting);
   }
   IOLockUnlock(bb_lock);
+}
+
+static void bb_diag_set_u32(OSDictionary *dict, const char *key, uint32_t value)
+{
+  OSNumber *n = OSNumber::withNumber(uint64_t(value), 32);
+  if (n) {
+    dict->setObject(key, n);
+    n->release();
+  }
+}
+
+static void bb_diag_set_i32(OSDictionary *dict, const char *key, int32_t value)
+{
+  OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(static_cast<int64_t>(value)), 32);
+  if (n) {
+    dict->setObject(key, n);
+    n->release();
+  }
+}
+
+static void bb_diag_set_str(OSDictionary *dict, const char *key, const char *value)
+{
+  OSString *s = OSString::withCString(value ? value : "");
+  if (s) {
+    dict->setObject(key, s);
+    s->release();
+  }
+}
+
+extern "C" void coachz_baseband_publish_diag(const struct QcomSdx70Diag *d)
+{
+  if (!d || !bb_lock) return;
+  IOLockLock(bb_lock);
+  IOService *svc = bb_baseband_service;
+  if (svc) svc->retain();
+  IOLockUnlock(bb_lock);
+  if (!svc) return;
+
+  OSDictionary *dict = OSDictionary::withCapacity(24);
+  if (!dict) {
+    svc->release();
+    return;
+  }
+
+  bb_diag_set_u32(dict, "uim_valid", d->uim_valid);
+  bb_diag_set_u32(dict, "num_cards", d->num_cards);
+  bb_diag_set_u32(dict, "gw0_idx", d->gw0_idx);
+  bb_diag_set_u32(dict, "gw1_idx", d->gw1_idx);
+  bb_diag_set_u32(dict, "c1x0_idx", d->c1x0_idx);
+  bb_diag_set_u32(dict, "c1x1_idx", d->c1x1_idx);
+  bb_diag_set_i32(dict, "dms_mode", d->dms_mode);
+  bb_diag_set_i32(dict, "dms_off_reason", d->dms_off_reason);
+  bb_diag_set_i32(dict, "dms_hw_restricted", d->dms_hw_restricted);
+  bb_diag_set_i32(dict, "dms_rc", d->dms_rc);
+  bb_diag_set_i32(dict, "uim_rc", d->uim_rc);
+  bb_diag_set_str(dict, "radio_skip_reason", d->radio_skip_reason[0] ? d->radio_skip_reason : "none");
+
+  char buf[160];
+  for (unsigned i = 0; i < 2u; ++i) {
+    const struct QcomSdx70DiagCard &c = d->card[i];
+    snprintf(buf, sizeof(buf),
+             "s=%d err=%d n=%d a0=%d/%d a1=%d/%d upin=%d pin=%d sim=%d sub=%d",
+             (int)c.card_state, (int)c.error_code, (int)c.num_apps,
+             (int)c.app0_type, (int)c.app0_state,
+             (int)c.app1_type, (int)c.app1_state,
+             (int)c.upin_state, (int)c.pin1_state,
+             (int)c.sim_state, (int)c.sim_sub);
+    bb_diag_set_str(dict, i == 0u ? "c0" : "c1", buf);
+  }
+
+  snprintf(buf, sizeof(buf), "n=%u s0=%u/%u/%u s1=%u/%u/%u r=0x%x/0x%x rc=%d",
+           d->slot_count,
+           unsigned(d->slot_presence[0]), unsigned(d->slot_active[0]), unsigned(d->slot_logical[0]),
+           unsigned(d->slot_presence[1]), unsigned(d->slot_active[1]), unsigned(d->slot_logical[1]),
+           unsigned(d->route[0]), unsigned(d->route[1]), (int)d->slot_rc);
+  bb_diag_set_str(dict, "slots", buf);
+
+  snprintf(buf, sizeof(buf), "any=%u pri=%u sec=%u sec_only=%u mask=%u",
+           unsigned(d->uim_ready_any), unsigned(d->uim_ready_pri),
+           unsigned(d->uim_ready_sec), unsigned(d->secondary_only),
+           unsigned(d->sim_ready_mask));
+  bb_diag_set_str(dict, "uim_rdy", buf);
+
+  snprintf(buf, sizeof(buf), "ok=%u bad=%u tx=%u rx=%u",
+           d->uim_ok, d->uim_bad, d->uim_tx, d->uim_rx);
+  bb_diag_set_str(dict, "uim_counts", buf);
+
+  snprintf(buf, sizeof(buf), "dms=%u/%u uim=%u/%u",
+           d->dms_tx, d->dms_rx, d->uim_tx, d->uim_rx);
+  bb_diag_set_str(dict, "radio_counts", buf);
+
+  snprintf(buf, sizeof(buf), "en=%u att=%d rc=%d ipa_ntf=%u adm=%u pwr=%u rst=%u sec=%u",
+           unsigned(d->online_enabled), (int)d->online_attempts, (int)d->online_last_rc,
+           unsigned(d->ipa_notify_ready), unsigned(d->admitted),
+           unsigned(d->powered), unsigned(d->abp_reset), d->radio_seconds);
+  bb_diag_set_str(dict, "online", buf);
+
+  bb_diag_set_u32(dict, "tftp_hits", d->tftp_hits);
+  bb_diag_set_u32(dict, "tftp_misses", d->tftp_misses);
+  bb_diag_set_i32(dict, "tftp_last_miss_rc", d->tftp_last_miss_rc);
+
+  OSArray *misses = OSArray::withCapacity(d->tftp_miss_count ? d->tftp_miss_count : 1u);
+  if (misses) {
+    for (uint32_t i = 0; i < d->tftp_miss_count && i < QCOM_SDX70_DIAG_TFTP_MISSES_MAX; ++i) {
+      OSString *path = OSString::withCString(d->tftp_miss_paths[i]);
+      if (path) {
+        misses->setObject(path);
+        path->release();
+      }
+    }
+    dict->setObject("tftp_miss_paths", misses);
+    misses->release();
+  }
+
+  svc->setProperty("Sdx70Diag", dict);
+  dict->release();
+  svc->release();
 }
 
 extern "C" void __GLOBAL__sub_I_coachz_baseband_cpp(void) __asm__("__GLOBAL__sub_I_coachz_baseband.cpp") __attribute__((weak));
