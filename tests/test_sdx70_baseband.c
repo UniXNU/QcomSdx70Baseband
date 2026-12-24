@@ -1702,6 +1702,50 @@ static void test_sdx70_diag_snapshot(void)
     qcom_sdx70_diag_set_slots(&d, 2u, 2u, 1u, 1u, 1u, 0u, 0u, 0x0101u, 0u, 0);
     CHECK(d.dirty == 0u);
 
+    /* MPSS crash reason sanitization, unterminated SMEM bound, trailing trim, truncation & dedup */
+    d.dirty = 0u;
+    CHECK(d.mpss_crash[0] == '\0');
+    qcom_sdx70_diag_record_mpss_crash(&d, "err_fatal:\tfoo\nbar\x01\r\n   ", 24u);
+    CHECK(d.dirty == 1u && strcmp(d.mpss_crash, "err_fatal: foo bar?") == 0);
+    d.dirty = 0u;
+    qcom_sdx70_diag_record_mpss_crash(&d, "err_fatal: foo bar?", 19u);
+    CHECK(d.dirty == 0u);
+    /* Unterminated buffer stops strictly at raw_len */
+    const char unterminated[8] = { 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H' };
+    qcom_sdx70_diag_record_mpss_crash(&d, unterminated, 5u);
+    CHECK(d.dirty == 1u && strcmp(d.mpss_crash, "ABCDE") == 0);
+    /* Overlong crash reason truncates cleanly to QCOM_SDX70_DIAG_CRASH_MAX - 1 */
+    char long_crash[220];
+    memset(long_crash, 'C', sizeof(long_crash));
+    long_crash[2] = '\x7f';
+    qcom_sdx70_diag_record_mpss_crash(&d, long_crash, sizeof(long_crash));
+    CHECK(d.dirty == 1u && strlen(d.mpss_crash) == QCOM_SDX70_DIAG_CRASH_MAX - 1u);
+    CHECK(d.mpss_crash[2] == '?');
+    /* NULL / empty clears string cleanly */
+    qcom_sdx70_diag_record_mpss_crash(&d, NULL, 0u);
+    CHECK(d.dirty == 1u && d.mpss_crash[0] == '\0');
+
+    /* Link & SMP2P snapshot dirty tracking + freestanding summary formatting */
+    d.dirty = 0u;
+    qcom_sdx70_diag_set_link(&d, 0x80000000u, 0u, 1u, 64u, -2, 123u, 45u, 6u, 0x7u, 3u);
+    CHECK(d.dirty == 1u);
+    d.dirty = 0u;
+    qcom_sdx70_diag_set_link(&d, 0x80000000u, 0u, 1u, 64u, -2, 123u, 45u, 6u, 0x7u, 3u);
+    CHECK(d.dirty == 0u);
+    char link_buf[160];
+    qcom_sdx70_diag_format_link(&d, link_buf, sizeof(link_buf));
+    CHECK(strcmp(link_buf, "slave=0x80000000 glink=0/1 txq=64/-2 rx=123 tx=45 drop=6") == 0);
+    qcom_sdx70_diag_format_smp2p(&d, link_buf, sizeof(link_buf));
+    CHECK(strcmp(link_buf, "val=0x7 chg=3") == 0);
+    /* Tiny buffer safely truncates and NUL-terminates without overflow */
+    char tiny[12];
+    qcom_sdx70_diag_format_link(&d, tiny, sizeof(tiny));
+    CHECK(strlen(tiny) == sizeof(tiny) - 1u && strcmp(tiny, "slave=0x800") == 0);
+    /* INT32_MIN formatting is UBSan-clean */
+    qcom_sdx70_diag_set_link(&d, 0u, 1u, 0u, 0u, INT32_MIN, 0u, 0u, 0u, 0u, 0u);
+    qcom_sdx70_diag_format_link(&d, link_buf, sizeof(link_buf));
+    CHECK(strcmp(link_buf, "slave=0x0 glink=1/0 txq=0/-2147483648 rx=0 tx=0 drop=0") == 0);
+
 #ifdef __cplusplus
     /* End-to-end QMI UIM 0x2f TLV 0x10 wire decode -> msCards (MsWaiting) -> QcomSdx70Diag snapshot:
      * Card 0 present, unbound gw0=0xffff, 2 apps: USIM (type=2, state=1 DETECTED, pin1=2) + ISIM (type=5, state=1)
