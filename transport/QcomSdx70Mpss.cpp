@@ -1108,6 +1108,7 @@ static int observeIpaAp()
 }
 
 static void queryRadio(bool uimOnly = false);
+static void syncDiagAndPublish(bool force);
 
 #include "../commcenter/MarbleSimSlots.inc"
 #include "../commcenter/MarbleReinsert.inc"

@@ -36,11 +36,13 @@
 #include "../commcenter/XiguaBasebandBootState.h"
 #include "../commcenter/XiguaModemUimPolicy.h"
 #include "../commcenter/MarbleRadioStatus.h"
+#include "../commcenter/MarbleReinsertPolicy.h"
 #include "../commcenter/QcomModemRadio.h"
 #include "../commcenter/MarbleCellularService.h"
 #include "../commcenter/QcomSdx70Diag.h"
 
 #ifdef __cplusplus
+#include <errno.h>
 #include "../ims/QcomModemWdsSession.h"
 #include "../ims/XiguaImsDcmActivation.h"
 #include "../ims/XiguaVoiceCallState.h"
@@ -48,6 +50,8 @@
 #include "../ims/QcomRingback.h"
 #include "../commcenter/MarbleSimSlots.h"
 #include "../commcenter/MarblePdc.h"
+#define QCOM_UIM_RECOVERY_HOST_PURE 1
+#include "../commcenter/CommCenterUimRecovery.inc"
 #endif
 
 static int failures;
@@ -1777,6 +1781,353 @@ static void test_sdx70_diag_snapshot(void)
     if (!failures) printf("PASS Sdx70Diag Zero-PII Snapshot (UIM 0x2f, Slots, Skip Reason, TFTP Misses)\n");
 }
 
+#ifdef __cplusplus
+/* Minimal isolated harness to exercise the real MarbleReinsert.inc state machine. */
+namespace mr_test_harness {
+static const uint32_t kRadioPort = 0x4000u;
+static const uint32_t QCOM_QRTR_DATA = 1u;
+static uint32_t gNowMs = 0u;
+static uint32_t gRemoteNode = 0u;
+static uint64_t xiguaEpoch = 1ull;
+static uint32_t gTxCount = 0u;
+static struct { uint32_t node, port; uint16_t txn; bool waiting; } radioPeers[4] = {};
+static volatile int32_t native_xigua_sim_slots[40] = {};
+static volatile int32_t native_xigua_nas2[4] = {};
+static volatile int32_t native_xigua_nas_routes[2][4] = {};
+static volatile int32_t native_xigua_uim[11] = {};
+static volatile int32_t native_xigua_reinsert[20] = {};
+static volatile int32_t native_radio_status[4][8] = {};
+static struct QcomSdx70Diag gDiag;
+
+static unsigned gEmittedCount = 0u;
+static uint8_t gEmittedPkt[64] = {};
+static unsigned gEmittedLen = 0u;
+static uint32_t gEmittedDstPort = 0u;
+static unsigned gQueryRadioCalls = 0u;
+static unsigned gDiagPublishCalls = 0u;
+
+static inline uint32_t mft_ms() { return gNowMs; }
+static inline void syncDiagAndPublish(bool) { gDiagPublishCalls++; }
+static inline void queryRadio(bool) { gQueryRadioCalls++; }
+static inline int qrtrEmit(uint32_t, uint32_t, uint32_t, uint32_t dst_port,
+                           const uint8_t *buf, uint32_t len)
+{
+    gEmittedCount++;
+    gEmittedDstPort = dst_port;
+    gEmittedLen = len;
+    if (len <= sizeof(gEmittedPkt)) memcpy(gEmittedPkt, buf, len);
+    return 0;
+}
+#define IOLog(...) do {} while (0)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#include "../commcenter/MarbleSimSlots.inc"
+#pragma clang diagnostic pop
+#include "../commcenter/MarbleReinsert.inc"
+#undef IOLog
+
+static void reset_env(uint32_t now_ms, int32_t dms_mode, int32_t dms_off, int32_t dms_hwr)
+{
+    gNowMs = now_ms;
+    gRemoteNode = 0u;
+    xiguaEpoch = 1ull;
+    gTxCount = 0u;
+    gEmittedCount = 0u;
+    gEmittedLen = 0u;
+    gEmittedDstPort = 0u;
+    memset(gEmittedPkt, 0, sizeof(gEmittedPkt));
+    gQueryRadioCalls = 0u;
+    gDiagPublishCalls = 0u;
+    memset(radioPeers, 0, sizeof(radioPeers));
+    radioPeers[0] = { 0u, 100u, 1u, false };
+    radioPeers[1] = { 0u, 101u, 1u, false };
+    memset((void *)native_xigua_sim_slots, 0, sizeof(native_xigua_sim_slots));
+    native_xigua_sim_slots[0] = 1;
+    memset((void *)native_xigua_nas2, 0, sizeof(native_xigua_nas2));
+    native_xigua_nas2[0] = 1;
+    memset((void *)native_xigua_uim, 0, sizeof(native_xigua_uim));
+    memset((void *)native_xigua_reinsert, 0, sizeof(native_xigua_reinsert));
+    memset((void *)native_radio_status, 0, sizeof(native_radio_status));
+    native_radio_status[0][0] = 1;
+    native_radio_status[0][1] = 1;
+    native_radio_status[0][2] = 0;
+    native_radio_status[0][3] = dms_mode;
+    native_radio_status[0][4] = dms_off;
+    native_radio_status[0][5] = dms_hwr;
+    qcom_sdx70_diag_init(&gDiag);
+    ms = {};
+    ms.node = 0u;
+    ms.port = 101u;
+    ms.epoch = xiguaEpoch;
+    ms.sockets.count = 2u;
+    ms.sockets.slot[0] = { 2u, 1u, 1u };
+    ms.sockets.slot[1] = { 1u, 0u, 0u };
+}
+
+static void make_unbound_usim(QmStatus &u, MarbleUsimView &view, const uint8_t aid[7],
+                              unsigned pin, unsigned upin, unsigned view_count, unsigned err)
+{
+    u = {};
+    u.cards = 2u;
+    for (unsigned i = 0; i < 4u; ++i) u.provisioning_index[i] = 0xffffu;
+    u.card_state[0] = 1u;
+    u.card_error[0] = (uint8_t)err;
+    u.application_count[0] = 1u;
+    u.application_type[0][0] = 2u;
+    u.application_state[0][0] = 1u;
+    u.card_state[1] = 0u;
+    ms.cards = msCards(u);
+    view = {};
+    view.count[0] = (uint8_t)view_count;
+    view.aid[0] = aid;
+    view.len[0] = 7u;
+    view.pin[0] = (uint8_t)pin;
+    view.upin[0] = (uint8_t)upin;
+}
+} /* namespace mr_test_harness */
+#endif
+
+/* ------------------------------------------------------------------ 11. Cold-boot UIM 0x38 & CommCenterUimRecovery */
+static void test_uim_coldboot_provisioning_and_recovery(void)
+{
+    /* 1. Pure policy checks (C11 & C++17) */
+    volatile int32_t dms_offline[8] = { 1, 1, 0, 3, -1, -1, 0, 0 };
+    volatile int32_t dms_offline_zero[8] = { 1, 1, 0, 3, 0, 0, 0, 0 };
+    volatile int32_t dms_offline_reason[8] = { 1, 1, 0, 3, 2, -1, 0, 0 };
+    volatile int32_t dms_offline_hwr[8] = { 1, 1, 0, 3, -1, 1, 0, 0 };
+    volatile int32_t dms_online[8] = { 1, 1, 0, 0, -1, -1, 0, 0 };
+    volatile int32_t dms_online_hwr[8] = { 1, 1, 0, 0, -1, 1, 0, 0 };
+    volatile int32_t dms_lpm[8] = { 1, 1, 0, 1, -1, -1, 0, 0 };
+    volatile int32_t dms_shutting[8] = { 1, 1, 0, 5, -1, -1, 0, 0 };
+    volatile int32_t dms_none[8] = { 0, 0, 0, 3, -1, -1, 0, 0 };
+    volatile int32_t dms_err[8] = { 1, 1, 1, 3, -1, -1, 0, 0 };
+
+    CHECK(mr_dms_allows_provisioning(dms_offline) == 1);
+    CHECK(mr_dms_allows_provisioning(dms_offline_zero) == 1);
+    CHECK(mr_dms_allows_provisioning(dms_online) == 1);
+    CHECK(mr_dms_allows_provisioning(dms_offline_reason) == 0);
+    CHECK(mr_dms_allows_provisioning(dms_offline_hwr) == 0);
+    CHECK(mr_dms_allows_provisioning(dms_online_hwr) == 0);
+    CHECK(mr_dms_allows_provisioning(dms_lpm) == 0);
+    CHECK(mr_dms_allows_provisioning(dms_shutting) == 0);
+    CHECK(mr_dms_allows_provisioning(dms_none) == 0);
+    CHECK(mr_dms_allows_provisioning(dms_err) == 0);
+
+    CHECK(mr_pin_safe(0u) == 1 && mr_pin_safe(2u) == 1 && mr_pin_safe(3u) == 1);
+    CHECK(mr_pin_safe(1u) == 0 && mr_pin_safe(4u) == 0 && mr_pin_safe(5u) == 0);
+
+    CHECK(mr_slot_eligible(0, 0, 0, 1000u, 0u) == 1);       /* cold boot */
+    CHECK(mr_slot_eligible(0, 0, 1, 1000u, 0u) == 0);       /* already attempted */
+    CHECK(mr_slot_eligible(1, 0, 0, 1000u, 0u) == 0);       /* already healthy */
+    CHECK(mr_slot_eligible(0, 1, 0, 1000u, 31000u) == 1);   /* hot-swap in window */
+    CHECK(mr_slot_eligible(0, 1, 0, 31000u, 31000u) == 0);  /* hot-swap expired */
+    CHECK(mr_slot_eligible(0, 1, 0, 1000u, 0u) == 0);       /* hot-swap unarmed */
+    CHECK(mr_slot_eligible(0, 1, 1, 1000u, 31000u) == 0);   /* hot-swap attempted */
+    CHECK(mr_slot_eligible(0, 1, 0, 0xfffffff0u, 0x1000u) == 1); /* wraparound */
+
+    /* 2. QMI UIM 0x0038 encode/decode */
+    const uint8_t aid[7] = { 0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02 };
+    uint8_t req[MR_REQ_MAX_LEN];
+    CHECK(mr_encode_change_provisioning(0x1234u, 2u, aid, 7u, req) == 0u);
+    CHECK(mr_encode_change_provisioning(0x1234u, 0u, aid, 4u, req) == 0u);
+    CHECK(mr_encode_change_provisioning(0x1234u, 0u, aid, 33u, req) == 0u);
+    CHECK(mr_encode_change_provisioning(0x1234u, 0u, NULL, 7u, req) == 0u);
+    unsigned req_len = mr_encode_change_provisioning(0x1234u, 0u, aid, 7u, req);
+    CHECK(req_len == 24u);
+    CHECK(req[0] == 0u && req[1] == 0x34u && req[2] == 0x12u && req[3] == 0x38u && req[4] == 0u);
+    CHECK(req[5] == 17u && req[6] == 0u);
+    CHECK(req[7] == 0x01u && req[8] == 2u && req[9] == 0u && req[10] == 0u && req[11] == 1u);
+    CHECK(req[12] == 0x10u && req[13] == 9u && req[14] == 0u && req[15] == 1u && req[16] == 7u);
+    CHECK(memcmp(req + 17, aid, 7u) == 0);
+    /* Slot 1 -> Secondary GW (session_type=2, slot_id=2) */
+    CHECK(mr_encode_change_provisioning(0x8f01u, 1u, aid, 7u, req) == 24u);
+    CHECK(req[10] == 2u && req[15] == 2u);
+
+    const uint8_t rsp_ok[14] = { 2, 0x34, 0x12, 0x38, 0, 7, 0, 2, 4, 0, 0, 0, 0, 0 };
+    const uint8_t rsp_err[14] = { 2, 0x34, 0x12, 0x38, 0, 7, 0, 2, 4, 0, 1, 0, 0x03, 0 };
+    const uint8_t rsp_opt[18] = { 2, 0x34, 0x12, 0x38, 0, 11, 0, 2, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, 1 };
+    const uint8_t rsp_bad[14] = { 2, 0x34, 0x12, 0x38, 0, 7, 0, 2, 4, 0, 1, 0, 0, 0 };
+    CHECK(mr_decode_change_provisioning_reply(0x1234u, rsp_ok, sizeof(rsp_ok)) == 0);
+    CHECK(mr_decode_change_provisioning_reply(0x1234u, rsp_err, sizeof(rsp_err)) == 3);
+    CHECK(mr_decode_change_provisioning_reply(0x1234u, rsp_opt, sizeof(rsp_opt)) == 0);
+    CHECK(mr_decode_change_provisioning_reply(0x1234u, rsp_bad, sizeof(rsp_bad)) == -1);
+    CHECK(mr_decode_change_provisioning_reply(0x9999u, rsp_ok, sizeof(rsp_ok)) == -2);
+
+    /* 3. Sdx70Diag uim_prov fields */
+    struct QcomSdx70Diag d;
+    qcom_sdx70_diag_init(&d);
+    CHECK(d.uim_prov_tx == 0u && d.uim_prov_rx == 0u && d.uim_prov_slot == 0 &&
+          d.uim_prov_mode == -1 && d.uim_prov_rc == -1);
+    qcom_sdx70_diag_record_uim_prov_tx(&d, 1u, 3, -115);
+    CHECK(d.dirty == 1u && d.uim_prov_tx == 1u && d.uim_prov_rx == 0u &&
+          d.uim_prov_slot == 1 && d.uim_prov_mode == 3 && d.uim_prov_rc == -115);
+    d.dirty = 0u;
+    qcom_sdx70_diag_record_uim_prov_result(&d, 1u, -60, 0); /* timeout: no rx bump */
+    CHECK(d.dirty == 1u && d.uim_prov_rx == 0u && d.uim_prov_rc == -60);
+    d.dirty = 0u;
+    qcom_sdx70_diag_record_uim_prov_result(&d, 1u, 0, 1); /* reply ok */
+    CHECK(d.dirty == 1u && d.uim_prov_rx == 1u && d.uim_prov_rc == 0);
+
+#ifdef __cplusplus
+    /* 4. CommCenterUimRecovery: bb_uim_decode_dual, bb_uim_extract_card_states, bb_uim_recovery_encode */
+    {
+        /* Dual-slot extended TLV (gw count=2, c1x count=2, slots=2):
+         * Slot 0: present, gw0=0xffff, 2 apps (ISIM app0 + USIM app1 DETECTED)
+         * Slot 1: present, gw1=0x0100, 1 app (USIM app0 READY) */
+        uint8_t ext[128] = {};
+        unsigned at = 0u;
+        ext[at++] = 2u; ext[at++] = 0xffu; ext[at++] = 0xffu; ext[at++] = 0x00u; ext[at++] = 0x01u;
+        ext[at++] = 2u; ext[at++] = 0xffu; ext[at++] = 0xffu; ext[at++] = 0xffu; ext[at++] = 0xffu;
+        ext[at++] = 2u; /* 2 slots */
+        /* Slot 0 */
+        ext[at++] = 1u; ext[at++] = 0u; ext[at++] = 3u; ext[at++] = 10u; ext[at++] = 0u; ext[at++] = 2u;
+        /* app0: USIM(2), DETECTED(1), aid0 (wrong aid) */
+        const uint8_t aid_a[7] = { 0xa0, 0, 0, 0, 0x87, 0x10, 0x01 };
+        const uint8_t aid_b[7] = { 0xa0, 0, 0, 0, 0x87, 0x10, 0x02 };
+        ext[at++] = 2u; ext[at++] = 1u; at += 4u;
+        ext[at++] = 7u; memcpy(ext + at, aid_a, 7u); at += 7u; at += 7u;
+        /* app1: USIM(2), DETECTED(1), aid_b (expected aid!) */
+        ext[at++] = 2u; ext[at++] = 1u; at += 4u;
+        ext[at++] = 7u; memcpy(ext + at, aid_b, 7u); at += 7u; at += 7u;
+        /* Slot 1 */
+        ext[at++] = 1u; ext[at++] = 0u; ext[at++] = 3u; ext[at++] = 10u; ext[at++] = 0u; ext[at++] = 1u;
+        ext[at++] = 2u; ext[at++] = 7u; at += 4u;
+        ext[at++] = 7u; memcpy(ext + at, aid, 7u); at += 7u; at += 7u;
+
+        uint8_t exp_aid[2][32] = {};
+        uint8_t exp_len[2] = { 7u, 0u };
+        memcpy(exp_aid[0], aid_b, 7u);
+        UsimSlotBinding parsed[2];
+        CHECK(bb_uim_decode_dual(ext, at, parsed, exp_aid, exp_len) == true);
+        CHECK(parsed[0].present && !parsed[0].ready && parsed[0].unbound);
+        CHECK(parsed[0].aid_bytes == 7u && memcmp(parsed[0].aid, aid_b, 7u) == 0);
+        CHECK(parsed[1].present && parsed[1].ready && !parsed[1].unbound);
+        CHECK(parsed[1].aid_bytes == 7u && memcmp(parsed[1].aid, aid, 7u) == 0);
+        CHECK(bb_uim_decode_dual(ext, at - 1u, parsed) == false);
+
+        /* Wrap in 0x32 indication TLV 0x12 and verify bb_uim_extract_card_states */
+        uint8_t ind[160] = {};
+        ind[0] = 4u; ind[1] = 1u; ind[2] = 0u; ind[3] = 0x32u; ind[4] = 0u;
+        uint32_t iw = 7u + cbd_tlv(ind + 7u, sizeof(ind) - 7u, 0x12u, ext, at);
+        cbd_wr16(ind + 5u, iw - 7u);
+        uint8_t states[2] = {};
+        unsigned scount = 0u;
+        CHECK(bb_uim_extract_card_states(ind, iw, states, &scount) == true);
+        CHECK(scount == 2u && states[0] == 1u && states[1] == 1u);
+
+        /* bb_uim_recovery_encode matches 0x0038 with txn 0x8f00 / 0x8f01 */
+        UimSlotRecovery st = {};
+        memcpy(st.aid, aid_b, 7u);
+        st.aid_bytes = 7u;
+        uint8_t rec_req[MR_REQ_MAX_LEN];
+        CHECK(bb_uim_recovery_encode(0u, st, rec_req) == 24u);
+        CHECK(rec_req[1] == 0x00u && rec_req[2] == 0x8fu && rec_req[3] == 0x38u && rec_req[10] == 0u && rec_req[15] == 1u);
+        CHECK(bb_uim_recovery_encode(1u, st, rec_req) == 24u);
+        CHECK(rec_req[1] == 0x01u && rec_req[2] == 0x8fu && rec_req[3] == 0x38u && rec_req[10] == 2u && rec_req[15] == 2u);
+    }
+
+    /* 5. End-to-end MarbleReinsert.inc: cold boot OFFLINE (3) -> settle -> single 0x38 -> reply rc=0 */
+    {
+        using namespace mr_test_harness;
+        reset_env(1000u, 3, -1, -1);
+        QmStatus u = {}; MarbleUsimView view = {};
+        make_unbound_usim(u, view, aid, 0u, 0u, 1u, 0u);
+        mrSample(u, view);
+        CHECK(gEmittedCount == 0u && ms.recovery.slot[0].since == 1000u);
+        gNowMs = 3499u;
+        mrSample(u, view);
+        CHECK(gEmittedCount == 0u);
+        gNowMs = 3500u;
+        mrSample(u, view);
+        CHECK(gEmittedCount == 1u && gEmittedDstPort == 101u && gEmittedLen == 24u);
+        CHECK(gEmittedPkt[0] == 0u && gEmittedPkt[3] == 0x38u && gEmittedPkt[10] == 0u && gEmittedPkt[15] == 1u);
+        CHECK(memcmp(gEmittedPkt + 17, aid, 7u) == 0);
+        CHECK(ms.recovery.slot[0].attempted == true && ms.recovery.inflight == 1u);
+        CHECK(gDiag.uim_prov_tx == 1u && gDiag.uim_prov_mode == 3 && gDiag.uim_prov_slot == 1 &&
+              gDiag.uim_prov_rc == -EINPROGRESS);
+        /* Subsequent samples must NOT resend (capped at 1 attempt) */
+        gNowMs = 6000u;
+        mrSample(u, view);
+        CHECK(gEmittedCount == 1u);
+        /* Deliver valid rc=0 reply */
+        const uint8_t ok[14] = { 2, gEmittedPkt[1], gEmittedPkt[2], 0x38, 0, 7, 0, 2, 4, 0, 0, 0, 0, 0 };
+        mrReply(0u, 101u, ok, sizeof(ok));
+        CHECK(ms.recovery.inflight == 0u && native_xigua_reinsert[6] == 0 && native_xigua_reinsert[8] == 1);
+        CHECK(gDiag.uim_prov_rx == 1u && gDiag.uim_prov_rc == 0 && ms.recovery.fastUntil != 0u);
+        /* Verify mrPoll() triggers fast-scan queryRadio(true) right after mrReply() */
+        mrPoll();
+        CHECK(gQueryRadioCalls == 1u);
+    }
+
+    /* 5b. End-to-end MarbleReinsert.inc: mrPoll() timeout records -ETIMEDOUT without bumping rx */
+    {
+        using namespace mr_test_harness;
+        reset_env(1000u, 3, -1, -1);
+        QmStatus u = {}; MarbleUsimView view = {};
+        make_unbound_usim(u, view, aid, 0u, 0u, 1u, 0u);
+        mrSample(u, view);
+        gNowMs = 3500u;
+        mrSample(u, view);
+        CHECK(ms.recovery.inflight == 1u && gDiag.uim_prov_tx == 1u && gDiag.uim_prov_rx == 0u);
+        gNowMs = 7500u;
+        mrPoll();
+        CHECK(ms.recovery.inflight == 0u && native_xigua_reinsert[6] == -ETIMEDOUT);
+        CHECK(gDiag.uim_prov_rx == 0u && gDiag.uim_prov_rc == -ETIMEDOUT && gDiag.uim_prov_slot == 1);
+    }
+
+    /* 6. End-to-end MarbleReinsert.inc: hot-swap reinsert still works identically */
+    {
+        using namespace mr_test_harness;
+        reset_env(1000u, 0, -1, -1);
+        ms.recovery.slot[0] = { true, false, false, 0u, 0u };
+        ms.sockets.slot[0] = { 1u, 0u, 0u };
+        mrPhysical();
+        CHECK(ms.recovery.slot[0].removed == true && ms.recovery.slot[0].healthy == false);
+        gNowMs = 2000u;
+        ms.sockets.slot[0] = { 2u, 1u, 1u };
+        QmStatus u = {}; MarbleUsimView view = {};
+        make_unbound_usim(u, view, aid, 0u, 0u, 1u, 0u);
+        mrPhysical();
+        CHECK(ms.recovery.slot[0].until == 32000u);
+        mrSample(u, view);
+        CHECK(gEmittedCount == 0u);
+        gNowMs = 4600u;
+        mrSample(u, view);
+        CHECK(gEmittedCount == 1u && gEmittedPkt[3] == 0x38u && gDiag.uim_prov_mode == 0);
+        const uint8_t ok[14] = { 2, gEmittedPkt[1], gEmittedPkt[2], 0x38, 0, 7, 0, 2, 4, 0, 0, 0, 0, 0 };
+        mrReply(0u, 101u, ok, sizeof(ok));
+        CHECK(ms.recovery.inflight == 0u && gDiag.uim_prov_rc == 0);
+    }
+
+    /* 7. End-to-end MarbleReinsert.inc: refusals (PIN, PUK, multi-app, error, hwr, off reason, LPM) */
+    {
+        using namespace mr_test_harness;
+        struct RefusalCase { int32_t mode, off, hwr; unsigned pin, upin, vcount, err; };
+        const RefusalCase cases[] = {
+            { 3, -1, -1, 1u, 0u, 1u, 0u }, /* PIN-locked */
+            { 3, -1, -1, 4u, 0u, 1u, 0u }, /* PUK-locked */
+            { 3, -1, -1, 0u, 0u, 2u, 0u }, /* multi-app */
+            { 3, -1, -1, 0u, 0u, 1u, 1u }, /* card error */
+            { 3, -1,  1, 0u, 0u, 1u, 0u }, /* DMS hw_restricted */
+            { 3,  1, -1, 0u, 0u, 1u, 0u }, /* DMS explicit offline reason */
+            { 1, -1, -1, 0u, 0u, 1u, 0u }, /* DMS LPM */
+        };
+        for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            const auto &c = cases[i];
+            reset_env(1000u, c.mode, c.off, c.hwr);
+            QmStatus u = {}; MarbleUsimView view = {};
+            make_unbound_usim(u, view, aid, c.pin, c.upin, c.vcount, c.err);
+            mrSample(u, view);
+            gNowMs = 5000u;
+            mrSample(u, view);
+            CHECK(gEmittedCount == 0u && !ms.recovery.slot[0].attempted);
+        }
+    }
+#endif
+
+    if (!failures) printf("PASS UIM Cold-Boot 0x38 Provisioning, Policy Refusals & CommCenterUimRecovery\n");
+}
+
 int main(void)
 {
     test_control_context_64bit();
@@ -1794,6 +2145,7 @@ int main(void)
     test_sahara_chip_and_pk_hash();
     test_mpss_proxy_votes_and_irq_wait();
     test_sdx70_diag_snapshot();
+    test_uim_coldboot_provisioning_and_recovery();
 #ifdef __cplusplus
     test_ims_verify_stop_and_dsds_and_voice();
 #endif
