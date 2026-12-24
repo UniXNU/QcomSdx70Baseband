@@ -1653,12 +1653,14 @@ static void test_sdx70_diag_snapshot(void)
     /* TFTP hit/miss tracking, deduplication, empty path, sanitization, and 8-path cap */
     d.dirty = 0u;
     qcom_sdx70_diag_record_tftp_stat(&d, "image/modem_pr/mcfg/a.mbn", 0);
-    CHECK(d.tftp_hits == 1u && d.tftp_misses == 0u && d.tftp_miss_count == 0u && d.dirty == 1u);
+    qcom_sdx70_diag_record_tftp_stat(&d, "image/modem_pr/mcfg/a.mbn", 0);
+    CHECK(d.tftp_hits == 2u && d.tftp_hit_count == 1u && d.tftp_misses == 0u && d.tftp_miss_count == 0u && d.dirty == 1u);
+    CHECK(strcmp(d.tftp_hit_paths[0], "image/modem_pr/mcfg/a.mbn") == 0);
     qcom_sdx70_diag_record_tftp_stat(&d, "image/modem_pr/miss1.cfg", -2);
     qcom_sdx70_diag_record_tftp_stat(&d, "image/modem_pr/miss1.cfg", -2);
     qcom_sdx70_diag_record_tftp_stat(&d, "", -13);
     qcom_sdx70_diag_record_tftp_stat(&d, NULL, -5);
-    CHECK(d.tftp_hits == 1u && d.tftp_misses == 4u && d.tftp_last_miss_rc == -5);
+    CHECK(d.tftp_hits == 2u && d.tftp_misses == 4u && d.tftp_last_miss_rc == -5);
     CHECK(d.tftp_miss_count == 2u);
     CHECK(strcmp(d.tftp_miss_paths[0], "image/modem_pr/miss1.cfg") == 0 && d.tftp_miss_rcs[0] == -2);
     CHECK(strcmp(d.tftp_miss_paths[1], "<empty>") == 0 && d.tftp_miss_rcs[1] == -5);
@@ -1672,6 +1674,15 @@ static void test_sdx70_diag_snapshot(void)
     CHECK(d.tftp_misses == 14u);
     CHECK(strcmp(d.tftp_miss_paths[2], "mcfg/unique_0.mbn") == 0);
     CHECK(strcmp(d.tftp_miss_paths[7], "mcfg/unique_5.mbn") == 0);
+
+    for (unsigned i = 0; i < 10u; ++i) {
+        snprintf(pathbuf, sizeof(pathbuf), "mcfg/hit_%u.mbn", i);
+        qcom_sdx70_diag_record_tftp_stat(&d, pathbuf, 0);
+    }
+    CHECK(d.tftp_hit_count == QCOM_SDX70_DIAG_TFTP_HITS_MAX);
+    CHECK(d.tftp_hits == 12u);
+    CHECK(strcmp(d.tftp_hit_paths[1], "mcfg/hit_0.mbn") == 0);
+    CHECK(strcmp(d.tftp_hit_paths[7], "mcfg/hit_6.mbn") == 0);
 
     /* Verify long miss path truncates safely with NUL termination */
     struct QcomSdx70Diag dlong;
@@ -2128,6 +2139,270 @@ static void test_uim_coldboot_provisioning_and_recovery(void)
     if (!failures) printf("PASS UIM Cold-Boot 0x38 Provisioning, Policy Refusals & CommCenterUimRecovery\n");
 }
 
+/* ------------------------------------------------------------------ 11. TFTP RFC 2347/7440 + RFS compliance */
+struct FakeTftpCtx {
+    uint8_t file_data[128];
+    uint32_t file_size;
+    uint8_t wr_data[128];
+    uint32_t wr_size;
+    uint32_t wr_calls;
+    uint32_t unlink_calls;
+    char last_unlinked[64];
+    int unlink_rc;
+    uint8_t tx_pkt[256];
+    uint32_t tx_len;
+    uint32_t tx_local_port;
+    uint32_t tx_count;
+};
+
+static int fake_tftp_stat(void *ctx, const char *rel, uint32_t *size_out)
+{
+    struct FakeTftpCtx *f = (struct FakeTftpCtx *)ctx;
+    if (strcmp(rel, "image/test.bin") == 0) {
+        *size_out = f->file_size;
+        return 0;
+    }
+    return -2;
+}
+
+static int fake_tftp_read(void *ctx, const char *rel, uint32_t off,
+                          void *dst, uint32_t len, uint32_t *read_out)
+{
+    struct FakeTftpCtx *f = (struct FakeTftpCtx *)ctx;
+    if (strcmp(rel, "image/test.bin") != 0 || off > f->file_size) return -2;
+    const uint32_t avail = f->file_size - off;
+    const uint32_t take = len < avail ? len : avail;
+    if (take > 0u) memcpy(dst, f->file_data + off, take);
+    *read_out = take;
+    return 0;
+}
+
+static int fake_tftp_write(void *ctx, const char *rel, uint32_t off,
+                           const void *src, uint32_t len)
+{
+    struct FakeTftpCtx *f = (struct FakeTftpCtx *)ctx;
+    (void)rel;
+    if (!src) return -1;
+    if (off + len > sizeof(f->wr_data)) return -1;
+    if (len > 0u) memcpy(f->wr_data + off, src, len);
+    if (off + len > f->wr_size || (off == 0u && len == 0u)) f->wr_size = off + len;
+    f->wr_calls++;
+    return 0;
+}
+
+static int fake_tftp_unlink(void *ctx, const char *rel)
+{
+    struct FakeTftpCtx *f = (struct FakeTftpCtx *)ctx;
+    f->unlink_calls++;
+    snprintf(f->last_unlinked, sizeof(f->last_unlinked), "%s", rel ? rel : "");
+    return f->unlink_rc;
+}
+
+static int fake_tftp_send(void *ctx, uint32_t local_port, uint32_t dst_node,
+                          uint32_t dst_port, const uint8_t *data, uint32_t len)
+{
+    struct FakeTftpCtx *f = (struct FakeTftpCtx *)ctx;
+    (void)dst_node;
+    (void)dst_port;
+    f->tx_count++;
+    f->tx_local_port = local_port;
+    f->tx_len = len < sizeof(f->tx_pkt) ? len : (uint32_t)sizeof(f->tx_pkt);
+    if (f->tx_len) memcpy(f->tx_pkt, data, f->tx_len);
+    return 0;
+}
+
+static uint32_t tftp_append_str(uint8_t *buf, uint32_t off, const char *s)
+{
+    const size_t n = strlen(s) + 1u;
+    memcpy(buf + off, s, n);
+    return off + (uint32_t)n;
+}
+
+static int tftp_oack_has_key(const uint8_t *pkt, uint32_t len, const char *key, const char **val_out)
+{
+    if (len < 2u || pkt[0] != 0u || pkt[1] != QCOM_TFTP_OACK) return 0;
+    uint32_t p = 2u;
+    while (p < len) {
+        const char *k = (const char *)(pkt + p);
+        while (p < len && pkt[p] != 0u) p++;
+        if (p >= len) return 0;
+        p++;
+        const char *v = (const char *)(pkt + p);
+        while (p < len && pkt[p] != 0u) p++;
+        if (p >= len) return 0;
+        p++;
+        if (strcmp(k, key) == 0) {
+            if (val_out) *val_out = v;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_tftp_rfs_protocol_compliance(void)
+{
+    struct FakeTftpCtx f;
+    memset(&f, 0, sizeof(f));
+    f.file_size = 64u;
+    for (unsigned i = 0; i < f.file_size; ++i) f.file_data[i] = (uint8_t)(0x40u + i);
+
+    struct qcom_sdx70_tftp_ops ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.context = &f;
+    ops.stat_file = fake_tftp_stat;
+    ops.read_file = fake_tftp_read;
+    ops.write_file = fake_tftp_write;
+    ops.unlink_file = fake_tftp_unlink;
+
+    struct qcom_tftp_state st;
+    qcom_tftp_init(&st, &ops, fake_tftp_send, &f);
+
+    uint8_t req[192];
+    const char *val = NULL;
+
+    /* 1. RRQ with ONLY tsize (case-insensitive): OACK MUST NOT include unsolicited blksize */
+    uint32_t n = 0u;
+    req[n++] = 0u; req[n++] = QCOM_TFTP_RRQ;
+    n = tftp_append_str(req, n, "/readonly/image/test.bin");
+    n = tftp_append_str(req, n, "OCTET");
+    n = tftp_append_str(req, n, "TSIZE");
+    n = tftp_append_str(req, n, "0");
+    n = tftp_append_str(req, n, "unknownopt");
+    n = tftp_append_str(req, n, "abc");
+    qcom_tftp_receive(&st, 0x4003u, 0u, 5000u, req, n);
+    CHECK(f.tx_len > 2u && f.tx_pkt[1] == QCOM_TFTP_OACK);
+    CHECK(!tftp_oack_has_key(f.tx_pkt, f.tx_len, "blksize", NULL));
+    CHECK(tftp_oack_has_key(f.tx_pkt, f.tx_len, "tsize", &val) && strcmp(val, "64") == 0);
+    CHECK(!tftp_oack_has_key(f.tx_pkt, f.tx_len, "unknownopt", NULL));
+    CHECK((st.opt_mask & QCOM_TFTP_OPT_TSIZE) != 0u && (st.opt_mask & QCOM_TFTP_OPT_BLKSIZE) == 0u);
+    const uint8_t abort_err[5] = { 0, QCOM_TFTP_ERROR, 0, 0, 0 };
+    qcom_tftp_receive(&st, f.tx_local_port, 0u, 5000u, abort_err, sizeof(abort_err));
+
+    /* 2. RRQ with seek + rsize + timeout + timeoutms + tsize reads exact slice */
+    n = 0u;
+    req[n++] = 0u; req[n++] = QCOM_TFTP_RRQ;
+    n = tftp_append_str(req, n, "/readonly/image/test.bin");
+    n = tftp_append_str(req, n, "octet");
+    n = tftp_append_str(req, n, "seek");      n = tftp_append_str(req, n, "10");
+    n = tftp_append_str(req, n, "rsize");     n = tftp_append_str(req, n, "12");
+    n = tftp_append_str(req, n, "timeout");   n = tftp_append_str(req, n, "5");
+    n = tftp_append_str(req, n, "TimeoutMS"); n = tftp_append_str(req, n, "250");
+    n = tftp_append_str(req, n, "tsize");     n = tftp_append_str(req, n, "0");
+    qcom_tftp_receive(&st, 0x4003u, 0u, 5001u, req, n);
+    CHECK(f.tx_pkt[1] == QCOM_TFTP_OACK);
+    CHECK(!tftp_oack_has_key(f.tx_pkt, f.tx_len, "blksize", NULL));
+    CHECK(tftp_oack_has_key(f.tx_pkt, f.tx_len, "seek", &val) && strcmp(val, "10") == 0);
+    CHECK(tftp_oack_has_key(f.tx_pkt, f.tx_len, "rsize", &val) && strcmp(val, "12") == 0);
+    CHECK(tftp_oack_has_key(f.tx_pkt, f.tx_len, "timeout", &val) && strcmp(val, "5") == 0);
+    CHECK(tftp_oack_has_key(f.tx_pkt, f.tx_len, "timeoutms", &val) && strcmp(val, "250") == 0);
+    CHECK(tftp_oack_has_key(f.tx_pkt, f.tx_len, "tsize", &val) && strcmp(val, "64") == 0);
+    const uint32_t xfer_port = f.tx_local_port;
+    const uint8_t ack0[4] = { 0, QCOM_TFTP_ACK, 0, 0 };
+    qcom_tftp_receive(&st, xfer_port, 0u, 5001u, ack0, sizeof(ack0));
+    CHECK(f.tx_pkt[1] == QCOM_TFTP_DATA && f.tx_pkt[3] == 1u && f.tx_len == 4u + 12u);
+    CHECK(memcmp(f.tx_pkt + 4u, f.file_data + 10u, 12u) == 0);
+    const uint8_t ack1[4] = { 0, QCOM_TFTP_ACK, 0, 1 };
+    qcom_tftp_receive(&st, xfer_port, 0u, 5001u, ack1, sizeof(ack1));
+
+    /* 3. WRQ + unlink: invokes unlink_file, sends OACK with unlink, no slot leak */
+    n = 0u;
+    req[n++] = 0u; req[n++] = QCOM_TFTP_WRQ;
+    n = tftp_append_str(req, n, "/readwrite/mcfg.tmp");
+    n = tftp_append_str(req, n, "octet");
+    n = tftp_append_str(req, n, "Unlink");
+    n = tftp_append_str(req, n, "0");
+    f.unlink_rc = 0;
+    qcom_tftp_receive(&st, 0x4003u, 0u, 5002u, req, n);
+    CHECK(f.unlink_calls == 1u && strcmp(f.last_unlinked, "mcfg.tmp") == 0);
+    CHECK(f.tx_pkt[1] == QCOM_TFTP_OACK);
+    CHECK(!tftp_oack_has_key(f.tx_pkt, f.tx_len, "blksize", NULL));
+    CHECK(tftp_oack_has_key(f.tx_pkt, f.tx_len, "unlink", &val) && strcmp(val, "0") == 0);
+    CHECK(st.unlink_count == 1u && !st.slots[0].active);
+
+    /* Unlink on missing file returns ERROR(1) */
+    f.unlink_rc = -2;
+    qcom_tftp_receive(&st, 0x4003u, 0u, 5003u, req, n);
+    CHECK(f.tx_pkt[1] == QCOM_TFTP_ERROR && f.tx_pkt[3] == QCOM_TFTP_ERR_NOTFOUND);
+
+    /* Unlink on /readonly/ path returns ERROR(2) */
+    n = 0u;
+    req[n++] = 0u; req[n++] = QCOM_TFTP_WRQ;
+    n = tftp_append_str(req, n, "/readonly/image/test.bin");
+    n = tftp_append_str(req, n, "octet");
+    n = tftp_append_str(req, n, "unlink");
+    n = tftp_append_str(req, n, "0");
+    qcom_tftp_receive(&st, 0x4003u, 0u, 5004u, req, n);
+    CHECK(f.tx_pkt[1] == QCOM_TFTP_ERROR && f.tx_pkt[3] == QCOM_TFTP_ERR_ACCESS);
+
+    /* Unlink on RRQ returns ERROR(8) */
+    req[1] = QCOM_TFTP_RRQ;
+    qcom_tftp_receive(&st, 0x4003u, 0u, 5005u, req, n);
+    CHECK(f.tx_pkt[1] == QCOM_TFTP_ERROR && f.tx_pkt[3] == QCOM_TFTP_ERR_OPTNEG);
+
+    /* 4. WRQ with windowsize=8 echoes windowsize=1 (RFC 7440) and deduplicates retransmitted DATA */
+    n = 0u;
+    req[n++] = 0u; req[n++] = QCOM_TFTP_WRQ;
+    n = tftp_append_str(req, n, "/readwrite/mcfg.tmp");
+    n = tftp_append_str(req, n, "octet");
+    n = tftp_append_str(req, n, "blksize");    n = tftp_append_str(req, n, "8");
+    n = tftp_append_str(req, n, "windowsize"); n = tftp_append_str(req, n, "8");
+    qcom_tftp_receive(&st, 0x4003u, 0u, 5006u, req, n);
+    CHECK(f.tx_pkt[1] == QCOM_TFTP_OACK);
+    CHECK(tftp_oack_has_key(f.tx_pkt, f.tx_len, "blksize", &val) && strcmp(val, "8") == 0);
+    CHECK(tftp_oack_has_key(f.tx_pkt, f.tx_len, "windowsize", &val) && strcmp(val, "1") == 0);
+    const uint32_t wr_port = f.tx_local_port;
+    const uint8_t d1[12] = { 0, QCOM_TFTP_DATA, 0, 1, 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H' };
+    qcom_tftp_receive(&st, wr_port, 0u, 5006u, d1, sizeof(d1));
+    CHECK(f.wr_calls == 1u && f.wr_size == 8u && f.tx_pkt[1] == QCOM_TFTP_ACK && f.tx_pkt[3] == 1u);
+    /* Retransmit block 1: MUST re-ACK 1 without calling write_file again */
+    qcom_tftp_receive(&st, wr_port, 0u, 5006u, d1, sizeof(d1));
+    CHECK(f.wr_calls == 1u && f.wr_size == 8u && f.tx_pkt[1] == QCOM_TFTP_ACK && f.tx_pkt[3] == 1u);
+    /* Final short block 2 */
+    const uint8_t d2[7] = { 0, QCOM_TFTP_DATA, 0, 2, '1', '2', '3' };
+    qcom_tftp_receive(&st, wr_port, 0u, 5006u, d2, sizeof(d2));
+    CHECK(f.wr_calls == 2u && f.wr_size == 11u && memcmp(f.wr_data, "ABCDEFGH123", 11u) == 0);
+
+    /* 5. WRQ with wsize=4 echoes wsize=1; out-of-sequence block returns ERROR(4) without corrupting offset */
+    n = 0u;
+    req[n++] = 0u; req[n++] = QCOM_TFTP_WRQ;
+    n = tftp_append_str(req, n, "/readwrite/mcfg.tmp");
+    n = tftp_append_str(req, n, "octet");
+    n = tftp_append_str(req, n, "wsize"); n = tftp_append_str(req, n, "4");
+    qcom_tftp_receive(&st, 0x4003u, 0u, 5007u, req, n);
+    CHECK(f.tx_pkt[1] == QCOM_TFTP_OACK);
+    CHECK(!tftp_oack_has_key(f.tx_pkt, f.tx_len, "blksize", NULL));
+    CHECK(tftp_oack_has_key(f.tx_pkt, f.tx_len, "wsize", &val) && strcmp(val, "1") == 0);
+    const uint32_t bad_port = f.tx_local_port;
+    const uint8_t bad_d3[6] = { 0, QCOM_TFTP_DATA, 0, 3, 'X', 'Y' };
+    qcom_tftp_receive(&st, bad_port, 0u, 5007u, bad_d3, sizeof(bad_d3));
+    CHECK(f.wr_calls == 2u && f.tx_pkt[1] == QCOM_TFTP_ERROR && f.tx_pkt[3] == QCOM_TFTP_ERR_BADOP);
+
+    /* 6. 0-byte WRQ invokes write_file(ctx, path, 0, non-null, 0) and ACKs block 1 */
+    f.wr_calls = 0u;
+    f.wr_size = 99u;
+    n = 0u;
+    req[n++] = 0u; req[n++] = QCOM_TFTP_WRQ;
+    n = tftp_append_str(req, n, "/readwrite/empty.tmp");
+    n = tftp_append_str(req, n, "octet");
+    qcom_tftp_receive(&st, 0x4003u, 0u, 5008u, req, n);
+    CHECK(f.tx_pkt[1] == QCOM_TFTP_ACK && f.tx_pkt[3] == 0u);
+    const uint8_t d1_empty[4] = { 0, QCOM_TFTP_DATA, 0, 1 };
+    qcom_tftp_receive(&st, f.tx_local_port, 0u, 5008u, d1_empty, sizeof(d1_empty));
+    CHECK(f.wr_calls == 1u && f.wr_size == 0u && f.tx_pkt[1] == QCOM_TFTP_ACK && f.tx_pkt[3] == 1u);
+
+    /* 7. Malformed option value returns ERROR(8) */
+    n = 0u;
+    req[n++] = 0u; req[n++] = QCOM_TFTP_RRQ;
+    n = tftp_append_str(req, n, "/readonly/image/test.bin");
+    n = tftp_append_str(req, n, "octet");
+    n = tftp_append_str(req, n, "blksize"); n = tftp_append_str(req, n, "abc");
+    qcom_tftp_receive(&st, 0x4003u, 0u, 5009u, req, n);
+    CHECK(f.tx_pkt[1] == QCOM_TFTP_ERROR && f.tx_pkt[3] == QCOM_TFTP_ERR_OPTNEG);
+
+    CHECK(st.rrq_count == 2u && st.wrq_count == 3u && st.unlink_count == 2u && st.errors == 5u);
+    if (!failures) printf("PASS TFTP RFC 2347/7440 + RFS (unlink, rsize/seek, wsize=1, dedup, 0-byte)\n");
+}
+
 int main(void)
 {
     test_control_context_64bit();
@@ -2145,6 +2420,7 @@ int main(void)
     test_sahara_chip_and_pk_hash();
     test_mpss_proxy_votes_and_irq_wait();
     test_sdx70_diag_snapshot();
+    test_tftp_rfs_protocol_compliance();
     test_uim_coldboot_provisioning_and_recovery();
 #ifdef __cplusplus
     test_ims_verify_stop_and_dsds_and_voice();

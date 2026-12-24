@@ -15,6 +15,7 @@ extern "C" {
 #endif
 
 #define QCOM_SDX70_DIAG_TFTP_MISSES_MAX  8u
+#define QCOM_SDX70_DIAG_TFTP_HITS_MAX    8u
 #define QCOM_SDX70_DIAG_TFTP_PATH_MAX    128u
 #define QCOM_SDX70_DIAG_REASON_MAX       24u
 
@@ -85,9 +86,22 @@ struct QcomSdx70Diag {
 
     char radio_skip_reason[QCOM_SDX70_DIAG_REASON_MAX];
 
+    uint32_t rmtfs_opens;
+    uint32_t rmtfs_reads;
+    uint32_t rmtfs_writes;
+    uint32_t rmtfs_errors;
+
+    uint32_t tftp_rrq;
+    uint32_t tftp_wrq;
+    uint32_t tftp_unlink;
+    uint32_t tftp_err;
+    uint32_t tftp_opt_mask;
+
     uint32_t tftp_hits;
     uint32_t tftp_misses;
     int32_t tftp_last_miss_rc;
+    uint32_t tftp_hit_count;
+    char tftp_hit_paths[QCOM_SDX70_DIAG_TFTP_HITS_MAX][QCOM_SDX70_DIAG_TFTP_PATH_MAX];
     uint32_t tftp_miss_count;
     int32_t tftp_miss_rcs[QCOM_SDX70_DIAG_TFTP_MISSES_MAX];
     char tftp_miss_paths[QCOM_SDX70_DIAG_TFTP_MISSES_MAX][QCOM_SDX70_DIAG_TFTP_PATH_MAX];
@@ -174,18 +188,27 @@ static inline void qcom_sdx70_diag_record_tftp_stat(struct QcomSdx70Diag *d,
                                                     const char *rel_path, int rc)
 {
     if (!d) return;
+    char clean[QCOM_SDX70_DIAG_TFTP_PATH_MAX];
+    const char *src = (rel_path && rel_path[0]) ? rel_path : "<empty>";
+    (void)qcom_sdx70_diag_copy_ascii(clean, sizeof(clean), src);
+
     if (rc == 0) {
         d->tftp_hits++;
         d->dirty = 1u;
+        for (uint32_t i = 0u; i < d->tftp_hit_count; ++i) {
+            if (qcom_sdx70_diag_streq(d->tftp_hit_paths[i], clean))
+                return;
+        }
+        if (d->tftp_hit_count < QCOM_SDX70_DIAG_TFTP_HITS_MAX) {
+            const uint32_t idx = d->tftp_hit_count++;
+            (void)qcom_sdx70_diag_copy_ascii(d->tftp_hit_paths[idx],
+                                             sizeof(d->tftp_hit_paths[idx]), clean);
+        }
         return;
     }
     d->tftp_misses++;
     d->tftp_last_miss_rc = rc;
     d->dirty = 1u;
-
-    char clean[QCOM_SDX70_DIAG_TFTP_PATH_MAX];
-    const char *src = (rel_path && rel_path[0]) ? rel_path : "<empty>";
-    (void)qcom_sdx70_diag_copy_ascii(clean, sizeof(clean), src);
 
     for (uint32_t i = 0u; i < d->tftp_miss_count; ++i) {
         if (qcom_sdx70_diag_streq(d->tftp_miss_paths[i], clean)) {

@@ -2011,6 +2011,22 @@ static void syncDiagAndPublish(bool force)
     gDiag.uim_ready_sec = uint8_t(native_xigua_uim[4] ? 1u : 0u);
     gDiag.secondary_only = msSecondaryOnly(ms.sockets, ms.cards, native_xigua_uim, native_xigua_nas2[0]) ? 1u : 0u;
     gDiag.sim_ready_mask = ms.cards.readyMask;
+    if (gDiag.rmtfs_opens != gRmtfs.opens || gDiag.rmtfs_reads != gRmtfs.reads ||
+        gDiag.rmtfs_writes != gRmtfs.writes || gDiag.rmtfs_errors != gRmtfs.errors ||
+        gDiag.tftp_rrq != gTftp.rrq_count || gDiag.tftp_wrq != gTftp.wrq_count ||
+        gDiag.tftp_unlink != gTftp.unlink_count || gDiag.tftp_err != gTftp.errors ||
+        gDiag.tftp_opt_mask != gTftp.opt_mask) {
+        gDiag.rmtfs_opens = gRmtfs.opens;
+        gDiag.rmtfs_reads = gRmtfs.reads;
+        gDiag.rmtfs_writes = gRmtfs.writes;
+        gDiag.rmtfs_errors = gRmtfs.errors;
+        gDiag.tftp_rrq = gTftp.rrq_count;
+        gDiag.tftp_wrq = gTftp.wrq_count;
+        gDiag.tftp_unlink = gTftp.unlink_count;
+        gDiag.tftp_err = gTftp.errors;
+        gDiag.tftp_opt_mask = gTftp.opt_mask;
+        gDiag.dirty = 1u;
+    }
     if (!gBasebandConfigured) return;
     if (!force && !gDiag.dirty) return;
     gDiag.dirty = 0u;
@@ -2230,6 +2246,16 @@ static int tftpStatLogged(void *ctx, const char *relPath, uint32_t *sizeOut)
             IOLog("[sdx70] TFTP hit: %s (%u B)\n", relPath ? relPath : "", sizeOut ? *sizeOut : 0u);
         else
             IOLog("[sdx70] TFTP miss: %s (rc=%d)\n", relPath ? relPath : "", rc);
+    }
+    return rc;
+}
+
+static int tftpUnlinkLogged(void *ctx, const char *relPath)
+{
+    const int rc = gCfg.tftp.unlink_file ? gCfg.tftp.unlink_file(ctx, relPath) : -ENOENT;
+    if (gTftpStatLogs < 24u) {
+        ++gTftpStatLogs;
+        IOLog("[sdx70] TFTP unlink: %s (rc=%d)\n", relPath ? relPath : "", rc);
     }
     return rc;
 }
@@ -2598,12 +2624,14 @@ static void onQrtrData(void *, uint32_t dst_port, uint32_t src_node, uint32_t sr
         uint8_t out[128];
         const uint32_t out_len = qcom_rmtfs_serve(&gRmtfs, body, len, out, sizeof(out));
         if (out_len) (void)qrtrEmit(QCOM_QRTR_DATA, kRmtfsPort, src_node, src_port, out, out_len);
+        syncDiagAndPublish(false);
         return;
     }
     if (dst_port == kTftpPort || dst_port == kTftpAltPort ||
         (dst_port >= QCOM_TFTP_TRANSFER_PORT_BASE &&
          dst_port < QCOM_TFTP_TRANSFER_PORT_BASE + QCOM_TFTP_TRANSFER_SLOTS)) {
         qcom_tftp_receive(&gTftp, dst_port, src_node, src_port, body, len);
+        syncDiagAndPublish(false);
         return;
     }
     if (dst_port == kIpaHostPort) {
@@ -2854,6 +2882,7 @@ static void mpssWorkerMain(void *, wait_result_t)
     qcom_sdx70_diag_init(&gDiag);
     gTftpWrappedOps = gCfg.tftp;
     gTftpWrappedOps.stat_file = tftpStatLogged;
+    gTftpWrappedOps.unlink_file = tftpUnlinkLogged;
     qcom_tftp_init(&gTftp, &gTftpWrappedOps, tftpSendBridge, nullptr);
     ci_setup(&gIpaHs);
 
