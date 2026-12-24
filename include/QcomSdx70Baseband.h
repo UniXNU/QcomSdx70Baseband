@@ -66,6 +66,7 @@ struct qcom_sdx70_tftp_ops {
                      void *dst, uint32_t length, uint32_t *read_out);
     int (*write_file)(void *ctx, const char *rel_path, uint32_t offset,
                       const void *src, uint32_t length);
+    int (*unlink_file)(void *ctx, const char *rel_path);
 };
 
 /* Board-provided firmware image reader for PAS 0x26 (modem_dtb.mdt),

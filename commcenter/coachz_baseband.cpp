@@ -1837,7 +1837,7 @@ extern "C" void coachz_baseband_publish_diag(const struct QcomSdx70Diag *d)
   IOLockUnlock(bb_lock);
   if (!svc) return;
 
-  OSDictionary *dict = OSDictionary::withCapacity(28);
+  OSDictionary *dict = OSDictionary::withCapacity(32);
   if (!dict) {
     svc->release();
     return;
@@ -1901,9 +1901,30 @@ extern "C" void coachz_baseband_publish_diag(const struct QcomSdx70Diag *d)
            unsigned(d->powered), unsigned(d->abp_reset), d->radio_seconds);
   bb_diag_set_str(dict, "online", buf);
 
+  snprintf(buf, sizeof(buf), "o=%u r=%u w=%u e=%u",
+           d->rmtfs_opens, d->rmtfs_reads, d->rmtfs_writes, d->rmtfs_errors);
+  bb_diag_set_str(dict, "rmtfs", buf);
+
+  snprintf(buf, sizeof(buf), "rrq=%u wrq=%u unl=%u err=%u opt=0x%x",
+           d->tftp_rrq, d->tftp_wrq, d->tftp_unlink, d->tftp_err, d->tftp_opt_mask);
+  bb_diag_set_str(dict, "tftp_ops", buf);
+
   bb_diag_set_u32(dict, "tftp_hits", d->tftp_hits);
   bb_diag_set_u32(dict, "tftp_misses", d->tftp_misses);
   bb_diag_set_i32(dict, "tftp_last_miss_rc", d->tftp_last_miss_rc);
+
+  OSArray *hits = OSArray::withCapacity(d->tftp_hit_count ? d->tftp_hit_count : 1u);
+  if (hits) {
+    for (uint32_t i = 0; i < d->tftp_hit_count && i < QCOM_SDX70_DIAG_TFTP_HITS_MAX; ++i) {
+      OSString *path = OSString::withCString(d->tftp_hit_paths[i]);
+      if (path) {
+        hits->setObject(path);
+        path->release();
+      }
+    }
+    dict->setObject("tftp_hit_paths", hits);
+    hits->release();
+  }
 
   OSArray *misses = OSArray::withCapacity(d->tftp_miss_count ? d->tftp_miss_count : 1u);
   if (misses) {
