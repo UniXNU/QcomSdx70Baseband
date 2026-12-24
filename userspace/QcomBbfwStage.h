@@ -15,6 +15,7 @@
 #ifndef QCOM_BBFW_STAGE_H
 #define QCOM_BBFW_STAGE_H
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -577,7 +578,39 @@ static inline int qcom_bbfw_read_manifest_hex(const char *manifest_hex_path, cha
     return 0;
 }
 
-/* Stage <update_dir>/<MavNN>.Release.bbfw and apticket into <preboot_root>/<MANIFEST_HEX>/...
+/* Locate <model>.Release.bbfw or versioned <model>-*.Release.bbfw inside dir. */
+static inline int qcom_bbfw_find_in_dir(const char *dir, const char *model,
+                                        char *out_path, size_t out_cap)
+{
+    if (!dir || !dir[0] || !model || !out_path || out_cap < 32u) return 0;
+    int n = snprintf(out_path, out_cap, "%s/%s.Release.bbfw", dir, model);
+    if (n > 0 && (size_t)n < out_cap && access(out_path, R_OK) == 0) return 1;
+
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    const size_t mlen = strlen(model);
+    const char *suffix = ".Release.bbfw";
+    const size_t slen = strlen(suffix);
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *name = de->d_name;
+        const size_t nlen = strlen(name);
+        if (nlen <= mlen + slen) continue;
+        if (strncmp(name, model, mlen) != 0) continue;
+        if (name[mlen] != '-' && name[mlen] != '.' && name[mlen] != '_') continue;
+        if (strcmp(name + nlen - slen, suffix) != 0) continue;
+        int pn = snprintf(out_path, out_cap, "%s/%s", dir, name);
+        if (pn > 0 && (size_t)pn < out_cap && access(out_path, R_OK) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+/* Stage <update_dir>/<MavNN>*.Release.bbfw and apticket into <preboot_root>/<MANIFEST_HEX>/...
  * Supports optional live manifest hex (96 uppercase hex chars from IODeviceTree:/chosen)
  * and optional synthesized IM4M bytes (falling back to manifest_hex_path / apticket_src).
  * Stages into .<model>.staging and atomically renames to <model> on first boot so
@@ -606,22 +639,10 @@ static inline int qcom_bbfw_stage_preboot_ex(const char *manifest_hex_override,
     }
     if (rc != 0) {
         rc = qcom_bbfw_read_manifest_hex(manifest_hex_path, hash_hex);
-        if (rc != 0) return rc;
+        if (rc != 0) return -ENODATA;
     }
 
-    static const char *const kModels[3] = { "Mav25", "Mav24", "Mav23" };
-    char zip_path[512];
-    const char *model = NULL;
-    for (unsigned i = 0; i < 3u; ++i) {
-        int n = snprintf(zip_path, sizeof(zip_path), "%s/%s.Release.bbfw", update_dir, kModels[i]);
-        if (n > 0 && (size_t)n < sizeof(zip_path) && access(zip_path, R_OK) == 0) {
-            model = kModels[i];
-            break;
-        }
-    }
-    if (!model) return -ENOENT;
-
-    /* Stage apticket.der BEFORE publishing the Baseband/<model> directory. */
+    /* Stage apticket.der BEFORE publishing Baseband/<model> (and even if .bbfw is missing). */
     int ticket_ok = 0;
     {
         char cache_dir[512], ticket_dst[540];
@@ -639,6 +660,33 @@ static inline int qcom_bbfw_stage_preboot_ex(const char *manifest_hex_override,
             }
         }
     }
+    if (res) res->apticket_staged = ticket_ok;
+
+    static const char *const kModels[3] = { "Mav25", "Mav24", "Mav23" };
+    const char *dirs[5] = {
+        update_dir,
+        "/private/var/ngpu/bbfw",
+        "/usr/standalone/update",
+        "/usr/standalone/update/Baseband",
+        "/usr/local/standalone/firmware/Baseband",
+    };
+    char zip_path[512];
+    const char *model = NULL;
+    for (unsigned d = 0; d < 5u && !model; ++d) {
+        if (!dirs[d] || !dirs[d][0]) continue;
+        int dup = 0;
+        for (unsigned prev = 0; prev < d; ++prev) {
+            if (dirs[prev] && strcmp(dirs[prev], dirs[d]) == 0) { dup = 1; break; }
+        }
+        if (dup) continue;
+        for (unsigned i = 0; i < 3u; ++i) {
+            if (qcom_bbfw_find_in_dir(dirs[d], kModels[i], zip_path, sizeof(zip_path))) {
+                model = kModels[i];
+                break;
+            }
+        }
+    }
+    if (!model) return -ENOENT;
 
     char base_dir[512], fw_dir[540], stage_dir[560];
     int bn = snprintf(base_dir, sizeof(base_dir), "%s/%s/usr/local/standalone/firmware/Baseband",
