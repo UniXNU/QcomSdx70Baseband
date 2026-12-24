@@ -13,18 +13,48 @@ static inline unsigned xigua_baseband_firmware_bootstage(unsigned owner_ready,
     return mode <= 3 || mode == 6 || mode == 7 ? 3 : 0;
 }
 
-/* Synchronized "bootstage" publication across all 3 baseband control services:
+/* Synchronized "bootstage" publication across all 4 baseband control services:
  *   0: AppleBasebandPCIControl
  *   1: AppleConvergedIPCBBControl
  *   2: IOAppleConvergedIPCControl
+ *   3: AppleBasebandPCIMAVControl
  * All services start at stage 0 and transition together (0 -> 3 -> 0) once a
  * verified DMS operating-mode reply is observed. */
 enum {
     XIGUA_CTRL_PCI = 0,
     XIGUA_CTRL_ACIPC_BB = 1,
     XIGUA_CTRL_ACIPC = 2,
-    XIGUA_CTRL_COUNT = 3
+    XIGUA_CTRL_PCI_MAV = 3,
+    XIGUA_CTRL_COUNT = 4
 };
+
+/* Update bootstate power gate on AppleBaseband CBC_POWER / reset selectors.
+ * Do NOT permanently retire bb_native_boot on an early CBC_POWER before DMS
+ * exits err 0x4a / mode=5 unless an active ABP reset is in flight.
+ * Returns 1 when bb_native_boot should retire/reset, 0 when it should keep
+ * observing DMS and advancing bootstage. */
+static inline unsigned xigua_baseband_boot_power_gate_update(
+    unsigned is_reset, unsigned is_power_call, unsigned powered,
+    unsigned ready_seen, unsigned abp_reset_pending, unsigned *power_gated)
+{
+    unsigned gate = power_gated ? *power_gated : 0u;
+    if (is_reset) {
+        gate = 0u;
+        if (power_gated) *power_gated = gate;
+        return 1u;
+    }
+    if (is_power_call) {
+        if (powered) {
+            gate = 0u;
+        } else if (ready_seen || abp_reset_pending) {
+            gate = 1u;
+        }
+        if (power_gated) *power_gated = gate;
+        return (abp_reset_pending || gate) ? 1u : 0u;
+    }
+    if (power_gated) *power_gated = gate;
+    return 0u;
+}
 
 struct XiguaBootstageSync {
     void *services[XIGUA_CTRL_COUNT];

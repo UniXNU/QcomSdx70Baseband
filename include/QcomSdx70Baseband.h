@@ -126,6 +126,11 @@ void qcom_sdx70_baseband_static_init(void);
  * [12] qrtr_servers, [13] ipa_init, [14] gsi_status, [15] bb_published. */
 extern volatile int32_t native_sdx70_boot_stats[16];
 
+/* Preboot BBFW staging telemetry reported by userspace cellular agent:
+ * [0] reported, [1] rc, [2] total, [3] present, [4] extracted,
+ * [5] ticket, [6] chosen, [7] active_written. */
+extern volatile int32_t native_xigua_bbfw[8];
+
 /* Register/update voice & GNSS callbacks before or after qcom_sdx70_start(). */
 void qcom_sdx70_set_voice_callbacks(const struct qcom_sdx70_voice_callbacks *cb);
 void qcom_sdx70_set_gnss_callbacks(const struct qcom_sdx70_gnss_callbacks *cb);

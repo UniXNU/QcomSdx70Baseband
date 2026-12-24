@@ -18,6 +18,14 @@ struct NativeBootState {
     bool pending = false, known = false, alive_pending = false;
 };
 NativeBootState bb_native_boot;
+uint64_t bb_native_boot_seen_epoch = 0;
+bool bb_native_boot_ready_seen = false;
+unsigned bb_native_boot_power_gated = 0u;
+
+bool bb_native_boot_powered()
+{
+    return bb_control.powered != 0 || bb_native_boot_power_gated == 0u;
+}
 
 bool bb_native_boot_peer_current(const cbq_server *peer)
 {
@@ -39,7 +47,7 @@ unsigned bb_native_boot_stage(uint32_t now)
     const auto &state = bb_native_boot;
     const auto *peer = cbq_server_find(&bb_qmux, 2);
     const bool ready = xigua_baseband_control_context_ready(bb_native_control, bb_now_ms64()) &&
-        bb_control.powered && !bb_abp_reset.pending && !bb_native_power_blocks_bootstate() && bb_native_boot_client_current() && bb_native_boot_peer_current(peer);
+        bb_native_boot_powered() && !bb_abp_reset.pending && !bb_native_power_blocks_bootstate() && bb_native_boot_client_current() && bb_native_boot_peer_current(peer);
     return xigua_baseband_firmware_bootstage(ready, bb_native_control.epoch,
         state.epoch, now, state.fresh_until, state.known, state.mode);
 }
@@ -74,7 +82,12 @@ void bb_native_boot_mode_event(unsigned mode)
 
 void bb_native_boot_context_updated(uint64_t now)
 {
-    if (!xigua_baseband_control_context_ready(bb_native_control, now) || !bb_control.powered ||
+    if (bb_native_boot_seen_epoch != bb_native_control.epoch) {
+        bb_native_boot_seen_epoch = bb_native_control.epoch;
+        bb_native_boot_ready_seen = false;
+        bb_native_boot_power_gated = 0u;
+    }
+    if (!xigua_baseband_control_context_ready(bb_native_control, now) || !bb_native_boot_powered() ||
         (bb_native_boot.slot >= 0 && bb_native_boot.epoch != bb_native_control.epoch))
         bb_native_boot_retire();
 }
@@ -102,6 +115,8 @@ bool bb_native_boot_reply(const cbq_result &r, uint32_t node, uint32_t port,
     if (result == QmOk) {
         state.mode = mode.operating_mode;
         state.known = state.mode <= 7;
+        if (state.known && (state.mode <= 3 || state.mode == 6 || state.mode == 7))
+            bb_native_boot_ready_seen = true;
         state.fresh_until = state.known && now <= UINT32_MAX - kNativeBootFreshness ?
             now + kNativeBootFreshness : 0;
     }
@@ -118,7 +133,7 @@ void bb_native_boot_poll()
     const uint32_t now = bb_now_ms();
     const uint64_t now64 = bb_now_ms64();
     const auto *peer = cbq_server_find(&bb_qmux, 2);
-    if (!xigua_baseband_control_context_ready(bb_native_control, now64) || !bb_control.powered || !peer || peer->version != 1 || bb_abp_reset.pending) {
+    if (!xigua_baseband_control_context_ready(bb_native_control, now64) || !bb_native_boot_powered() || !peer || peer->version != 1 || bb_abp_reset.pending) {
         bb_native_boot_retire();
         return;
     }

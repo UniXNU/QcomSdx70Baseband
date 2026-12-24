@@ -6,10 +6,12 @@
 extern "C" {
 volatile int32_t native_xigua_service[28];
 volatile int32_t native_xigua_ct[8];
+volatile int32_t native_xigua_bbfw[8];
 extern volatile uint64_t marble_system_sleep[24];
 }
 static IOLock *marbleCellLock;
 static MarbleCellConfig marblePublished;
+static bool marbleBbfwLogged;
 static int readMarbleCell SYSCTL_HANDLER_ARGS {
     if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
     if (req->newptr || !marbleCellLock) return EINVAL;
@@ -25,16 +27,31 @@ static int readMarbleCell SYSCTL_HANDLER_ARGS {
 }
 static int reportMarbleCell SYSCTL_HANDLER_ARGS {
     if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
-    if (!req->newptr || req->newlen!=sizeof(MarbleCellReport) || req->oldptr) return EINVAL;
-    static_assert(sizeof(MarbleCellReport)==32*sizeof(int32_t));
-    int32_t words[32]={};
-    int rc=SYSCTL_IN(req,words,sizeof words);
+    static_assert(sizeof(MarbleCellReport)==MARBLE_NET_REPORT_TOTAL_WORDS*sizeof(int32_t));
+    constexpr size_t kBaseBytes=MARBLE_NET_REPORT_BASE_WORDS*sizeof(int32_t);
+    if (!req->newptr || req->oldptr || (req->newlen!=kBaseBytes && req->newlen!=sizeof(MarbleCellReport)))
+        return EINVAL;
+    int32_t words[MARBLE_NET_REPORT_TOTAL_WORDS]={};
+    int rc=SYSCTL_IN(req,words,req->newlen);
     if (rc || words[0]!=MARBLE_NET_VERSION) return rc?rc:EINVAL;
+    bool logBbfw=false;
     IOLockLock(marbleCellLock);
     for (unsigned i=0;i<24;++i) native_xigua_service[4+i]=words[i];
     for (unsigned i=0;i<8;++i) native_xigua_ct[i]=words[24+i];
+    if (req->newlen==sizeof(MarbleCellReport) && words[32]) {
+        bool changed=!marbleBbfwLogged;
+        for (unsigned i=0;i<MARBLE_NET_REPORT_BBFW_WORDS;++i) {
+            if (native_xigua_bbfw[i]!=words[32+i]) changed=true;
+            native_xigua_bbfw[i]=words[32+i];
+        }
+        if (changed) { marbleBbfwLogged=true; logBbfw=true; }
+    }
     native_xigua_service[3]=native_xigua_service[3]+1;
     IOLockUnlock(marbleCellLock);
+    if (logBbfw) {
+        printf("XIGUA preboot bbfw: rc=%d total=%d present=%d extracted=%d ticket=%d chosen=%d active_written=%d\n",
+               words[33],words[34],words[35],words[36],words[37],words[38],words[39]);
+    }
     return 0;
 }
 SYSCTL_OID_MANUAL(_kern,OID_AUTO,marble_cellular,

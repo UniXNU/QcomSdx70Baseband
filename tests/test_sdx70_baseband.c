@@ -34,6 +34,7 @@
 #include "../commcenter/XiguaBasebandBootState.h"
 #include "../commcenter/XiguaModemUimPolicy.h"
 #include "../commcenter/MarbleRadioStatus.h"
+#include "../commcenter/MarbleCellularService.h"
 
 #ifdef __cplusplus
 #include "../ims/QcomModemWdsSession.h"
@@ -210,12 +211,23 @@ static void test_ipa_v55(void)
     const size_t n = qcom_ipa_v55_init_request(qmi, sizeof(qmi), 1u, sm8550_flavor, sm8550_shared,
                                                CI_PLATFORM_MSM_ANDROID, QCOM_IPA_V55_SMEM_SIZE,
                                                QCOM_IPA_V55_SMEM_BASE + 0x10000u);
-    CHECK(n == 189u);
+    CHECK(n == QCOM_IPA_V55_INIT_REQ_LEN && n == 193u);
     struct ci_msg m;
     CHECK(ci_parse(qmi, n, &m) && m.id == CI_INIT_DRIVER && m.type == CI_QMI_REQUEST);
     uint16_t tlen = 0;
     const uint8_t *v4r = ci_find(&m, 0x12u, &tlen);
     CHECK(v4r && tlen == 8u && ci_le32(v4r) == QCOM_IPA_SRAM_V4_ROUTE && ci_le32(v4r + 4) == 10u);
+    const uint8_t *uc = ci_find(&m, 0x18u, &tlen);
+    CHECK(uc && tlen == 1u && uc[0] == 0u);
+    const uint8_t *drop_base = ci_find(&m, 0x21u, &tlen);
+    CHECK(drop_base && tlen == 4u && ci_le32(drop_base) == QCOM_IPA_SRAM_STATS_DROP && ci_le32(drop_base) == 0x3870u);
+    const uint8_t *drop_sz = ci_find(&m, 0x22u, &tlen);
+    CHECK(drop_sz && tlen == 4u && ci_le32(drop_sz) == QCOM_IPA_SRAM_STATS_DROP_SZ && ci_le32(drop_sz) == 0x20u);
+    const uint8_t *fnr = ci_find(&m, 0x23u, &tlen);
+    CHECK(fnr && tlen == 10u && ci_le32(fnr) == QCOM_IPA_SRAM_STATS_FR &&
+          ci_le32(fnr + 4) == QCOM_IPA_V55_Q6_FNR_STATS_SIZE &&
+          fnr[8] == QCOM_IPA_V55_Q6_FNR_START_IDX && fnr[9] == QCOM_IPA_V55_Q6_FNR_END_IDX &&
+          ((uint32_t)fnr[9] + 1u) * 16u <= QCOM_IPA_SRAM_STATS_FR_SZ);
     const uint8_t *q6s = ci_find(&m, 0x24u, &tlen);
     CHECK(q6s && tlen == 8u && ci_le32(q6s + 4) == QCOM_IPA_V55_SMEM_SIZE);
     const uint8_t *q6p = ci_find(&m, 0x25u, &tlen);
@@ -477,16 +489,18 @@ static void build_qrtr_ctrl_pkt(uint8_t out[QRTR_HDR_LEN + QRTR_CTRL_LEN],
 
 static void test_bootstage_and_radio_peers(void)
 {
-    /* 1. Multi-service bootstage sync: all 3 control services start at 0, move 0 -> 3 -> 0 together */
+    /* 1. Multi-service bootstage sync: all 4 control services start at 0, move 0 -> 3 -> 0 together */
+    CHECK(XIGUA_CTRL_COUNT == 4);
     struct XiguaBootstageSync sync;
     memset(&sync, 0, sizeof(sync));
-    struct FakeControlSvc pci = { 99u, 0u }, acipc_bb = { 99u, 0u }, acipc = { 99u, 0u };
+    struct FakeControlSvc pci = { 99u, 0u }, acipc_bb = { 99u, 0u }, acipc = { 99u, 0u }, mav = { 99u, 0u };
     CHECK(xigua_bootstage_sync_register(&sync, XIGUA_CTRL_PCI, &pci, fake_apply_bootstage) == 1u);
     CHECK(xigua_bootstage_sync_register(&sync, XIGUA_CTRL_ACIPC_BB, &acipc_bb, fake_apply_bootstage) == 1u);
-    CHECK(pci.stage == 0u && acipc_bb.stage == 0u);
+    CHECK(xigua_bootstage_sync_register(&sync, XIGUA_CTRL_PCI_MAV, &mav, fake_apply_bootstage) == 1u);
+    CHECK(pci.stage == 0u && acipc_bb.stage == 0u && mav.stage == 0u);
 
-    CHECK(xigua_bootstage_sync_publish(&sync, 3u, fake_apply_bootstage) == 2u);
-    CHECK(sync.published == 3u && pci.stage == 3u && acipc_bb.stage == 3u);
+    CHECK(xigua_bootstage_sync_publish(&sync, 3u, fake_apply_bootstage) == 3u);
+    CHECK(sync.published == 3u && pci.stage == 3u && acipc_bb.stage == 3u && mav.stage == 3u);
 
     /* Late registration of IOAppleConvergedIPCControl immediately catches up to stage 3 */
     CHECK(xigua_bootstage_sync_register(&sync, XIGUA_CTRL_ACIPC, &acipc, fake_apply_bootstage) == 1u);
@@ -495,13 +509,42 @@ static void test_bootstage_and_radio_peers(void)
     /* Duplicate publish is a no-op */
     CHECK(xigua_bootstage_sync_publish(&sync, 3u, fake_apply_bootstage) == 0u);
 
-    /* Transition back to 0 updates all 3 simultaneously */
-    CHECK(xigua_bootstage_sync_publish(&sync, 0u, fake_apply_bootstage) == 3u);
-    CHECK(sync.published == 0u && pci.stage == 0u && acipc_bb.stage == 0u && acipc.stage == 0u);
+    /* Transition back to 0 updates all 4 simultaneously */
+    CHECK(xigua_bootstage_sync_publish(&sync, 0u, fake_apply_bootstage) == 4u);
+    CHECK(sync.published == 0u && pci.stage == 0u && acipc_bb.stage == 0u && acipc.stage == 0u && mav.stage == 0u);
 
-    /* Transition 0 -> 3 updates all 3 simultaneously */
-    CHECK(xigua_bootstage_sync_publish(&sync, 3u, fake_apply_bootstage) == 3u);
-    CHECK(sync.published == 3u && pci.stage == 3u && acipc_bb.stage == 3u && acipc.stage == 3u);
+    /* Transition 0 -> 3 updates all 4 simultaneously */
+    CHECK(xigua_bootstage_sync_publish(&sync, 3u, fake_apply_bootstage) == 4u);
+    CHECK(sync.published == 3u && pci.stage == 3u && acipc_bb.stage == 3u && acipc.stage == 3u && mav.stage == 3u);
+
+    /* Early bootstage==0 + CBC_POWER trap fix: do NOT retire bb_native_boot before DMS exits err 0x4a / mode=5 */
+    unsigned power_gated = 0u;
+    CHECK(xigua_baseband_boot_power_gate_update(0u, 1u, 0u, 0u, 0u, &power_gated) == 0u && power_gated == 0u);
+    CHECK(xigua_baseband_boot_power_gate_update(0u, 1u, 1u, 0u, 0u, &power_gated) == 0u && power_gated == 0u);
+    /* Once DMS has reached a ready mode, explicit CBC_POWER(0) gates & retires bootstage; CBC_POWER(1) un-gates */
+    CHECK(xigua_baseband_boot_power_gate_update(0u, 1u, 0u, 1u, 0u, &power_gated) == 1u && power_gated == 1u);
+    CHECK(xigua_baseband_boot_power_gate_update(0u, 1u, 1u, 1u, 0u, &power_gated) == 0u && power_gated == 0u);
+    /* Active ABP reset or explicit CBC_RESET_MODEM always retires bb_native_boot */
+    CHECK(xigua_baseband_boot_power_gate_update(0u, 1u, 0u, 0u, 1u, &power_gated) == 1u && power_gated == 1u);
+    CHECK(xigua_baseband_boot_power_gate_update(1u, 0u, 1u, 0u, 0u, &power_gated) == 1u && power_gated == 0u);
+
+    /* Post-IPA DPM/WDA gating & re-negotiation + SM8550 endpoint 23 + MarbleCellReport BBFW telemetry layout */
+    CHECK(QCOM_BASEBAND_MODEM_TX_ENDPOINT == 23u);
+    CHECK(sizeof(struct MarbleCellReport) == MARBLE_NET_REPORT_TOTAL_WORDS * sizeof(int32_t));
+    CHECK(MARBLE_NET_REPORT_BASE_WORDS == 32u && MARBLE_NET_REPORT_TOTAL_WORDS == 40u);
+    /* Defer DPM/WDA while IPA INIT_DRIVER is in flight (stages 1..4) */
+    CHECK(xigua_baseband_data_ipa_action(1u, 3, 0u, 0u, 0u, 0u) == 0u);
+    CHECK(xigua_baseband_data_ipa_action(1u, 4, 0u, 0u, 0u, 0u) == 0u);
+    /* Start DPM/WDA once native_ipa_init[17] == 1 */
+    CHECK(xigua_baseband_data_ipa_action(1u, 5, 1u, 0u, 0u, 0u) == 1u);
+    /* If a premature pre-IPA DPM/WDA already finished (63 B), auto-retire and re-run on 0 -> 1 */
+    CHECK(xigua_baseband_data_ipa_action(1u, 5, 1u, 1u, 1u, 0u) == 2u);
+    /* Once re-run with IPA complete, do not re-trigger */
+    CHECK(xigua_baseband_data_ipa_action(1u, 5, 1u, 1u, 1u, 1u) == 0u);
+    /* Safe fallback on non-IPA boards or if IPA init was skipped/failed */
+    CHECK(xigua_baseband_data_ipa_action(0u, 0, 0u, 0u, 0u, 0u) == 1u);
+    CHECK(xigua_baseband_data_ipa_action(1u, 0, 0u, 0u, 0u, 0u) == 1u);
+    CHECK(xigua_baseband_data_ipa_action(1u, 5, 0u, 0u, 0u, 0u) == 1u);
 
     /* 2. QRTR radioPeers[0..3] population (DMS=2, UIM=11, NAS=3, WDS=1), DEL_SERVER cleanup & IMS DCM gate */
     struct qrtr_state q;

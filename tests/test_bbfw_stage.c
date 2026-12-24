@@ -132,7 +132,7 @@ int main(void)
     snprintf(zip_path, sizeof(zip_path), "%s/Mav25.Release.bbfw", update_dir);
     write_file_bytes(zip_path, zip_buf, zip_len);
 
-    /* Boot #1: extracts STORED + DEFLATE entries, skips ../escape.bin, copies apticket.der */
+    /* Boot #1: extracts STORED + DEFLATE entries, skips ../escape.bin, copies apticket.der, writes active */
     struct qcom_bbfw_stage_result res;
     assert(qcom_bbfw_stage_preboot(manifest_path, ticket_path, update_dir, preboot_root, &res) == 0);
     assert(res.total_entries == 2u);
@@ -140,11 +140,28 @@ int main(void)
     assert(res.already_present == 0u);
     assert(res.failed == 0u);
     assert(res.apticket_staged == 1);
+    assert(res.apticket_written == 1);
+    assert(res.active_staged == 1);
+    assert(res.active_written == 1);
 
     char check_path[512];
+    snprintf(check_path, sizeof(check_path), "%s/active", preboot_root);
+    struct stat st;
+    assert(stat(check_path, &st) == 0 && st.st_size == 96);
+    {
+        char active_buf[97];
+        memset(active_buf, 0, sizeof(active_buf));
+        int afd = open(check_path, O_RDONLY);
+        assert(afd >= 0);
+        assert(qcom_bbfw_pread_exact(afd, active_buf, 96u, 0) == 0);
+        close(afd);
+        assert(memcmp(active_buf, hex_upper, 96u) == 0);
+    }
+    snprintf(check_path, sizeof(check_path), "%s/active.partial", preboot_root);
+    assert(stat(check_path, &st) != 0);
+
     snprintf(check_path, sizeof(check_path), "%s/%s/usr/local/standalone/firmware/Baseband/Mav25/sequencer_ram.elf",
              preboot_root, hex_upper);
-    struct stat st;
     assert(stat(check_path, &st) == 0 && st.st_size > 10);
     snprintf(check_path, sizeof(check_path), "%s/%s/usr/local/standalone/firmware/Baseband/escape.bin",
              preboot_root, hex_upper);
@@ -158,13 +175,16 @@ int main(void)
              preboot_root, hex_upper);
     assert(stat(check_path, &st) != 0);
 
-    /* Boot #2: idempotent fast-path skips all already-present files */
+    /* Boot #2: idempotent fast-path skips all already-present files and reports 0 new writes */
     assert(qcom_bbfw_stage_preboot(manifest_path, ticket_path, update_dir, preboot_root, &res) == 0);
     assert(res.total_entries == 2u);
     assert(res.extracted == 0u);
     assert(res.already_present == 2u);
     assert(res.failed == 0u);
     assert(res.apticket_staged == 1);
+    assert(res.apticket_written == 0);
+    assert(res.active_staged == 1);
+    assert(res.active_written == 0);
 
     /* Unsigned IM4M DER synthesis: verify exact ASN.1 DER structure, MSB padding, and override path */
     uint8_t im4m_a[512], im4m_b[512];
@@ -192,10 +212,30 @@ int main(void)
     assert(qcom_bbfw_stage_preboot_ex(hex_upper, "/nonexistent/manifest.hex",
                                       im4m_b, im4m_b_len, NULL,
                                       update_dir, preboot_root, &res) == 0);
-    assert(res.already_present == 2u && res.extracted == 0u && res.apticket_staged == 1);
+    assert(res.already_present == 2u && res.extracted == 0u &&
+           res.apticket_staged == 1 && res.apticket_written == 1 &&
+           res.active_staged == 1 && res.active_written == 0);
     snprintf(check_path, sizeof(check_path), "%s/%s/System/Library/Caches/apticket.der",
              preboot_root, hex_upper);
     assert(stat(check_path, &st) == 0 && (size_t)st.st_size == im4m_b_len);
+
+    /* New manifest hash updates <preboot_root>/active atomically with active_written == 1 */
+    const char *hex_next = "F0E1D2C3B4A5968778695A4B3C2D1E0FF0E1D2C3B4A5968778695A4B3C2D1E0FF0E1D2C3B4A5968778695A4B3C2D1E0F";
+    assert(qcom_bbfw_stage_preboot_ex(hex_next, "/nonexistent/manifest.hex",
+                                      im4m_b, im4m_b_len, NULL,
+                                      update_dir, preboot_root, &res) == 0);
+    assert(res.extracted == 2u && res.apticket_staged == 1 && res.apticket_written == 1 &&
+           res.active_staged == 1 && res.active_written == 1);
+    snprintf(check_path, sizeof(check_path), "%s/active", preboot_root);
+    {
+        char active_buf[97];
+        memset(active_buf, 0, sizeof(active_buf));
+        int afd = open(check_path, O_RDONLY);
+        assert(afd >= 0);
+        assert(qcom_bbfw_pread_exact(afd, active_buf, 96u, 0) == 0);
+        close(afd);
+        assert(memcmp(active_buf, hex_next, 96u) == 0);
+    }
 
     /* Corrupted CRC-32 must fail cleanly without leaving partial/corrupt target behind */
     char bad_dir[256];
