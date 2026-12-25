@@ -21,8 +21,12 @@ extern "C" {
 #define QCOM_IPA_V55_GSI_BASE        0x03e04000ull
 #define QCOM_IPA_V55_GSI_SIZE        0x000fc000ull
 
-/* IMEM & SMEM windows */
-#define QCOM_IPA_V55_IMEM_ADDR       0x14688000u
+/* IMEM & SMEM windows
+ * Official SM8550 (kalama) kalama-ipa.dtsi / kalamap-qcs.dtsi / nuwa DTBO:
+ *   qcom,additional-mapping = <0x146A8000 0x146A8000 0x2000>; (modem tables in IMEM,
+ *   immediately below qcom,msm-imem@146aa000). Mainline ipa_data-v5.5.c / sm8550.dtsi
+ *   list 0x14688000, which is off by 0x20000 and faults on real SM8550 silicon. */
+#define QCOM_IPA_V55_IMEM_ADDR       0x146a8000u
 #define QCOM_IPA_V55_IMEM_SIZE       0x00002000u
 #define QCOM_IPA_V55_SMEM_BASE       0x81d00000u
 #define QCOM_IPA_V55_SMEM_WINDOW     0x00200000u
