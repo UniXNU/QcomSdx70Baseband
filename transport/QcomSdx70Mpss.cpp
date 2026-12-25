@@ -215,7 +215,7 @@ constexpr uint32_t kRadioPort       = 0x4200u;
 
 constexpr uint32_t kEvSend          = 1u << 0;
 constexpr uint32_t kEvRx            = 1u << 1;
-constexpr uint32_t kFatal           = 1u << 31;
+constexpr uint32_t kFatal           = QCOM_SDX70_SLAVE_FATAL;
 
 struct MmioWindow {
     IOMemoryMap *map;
@@ -376,6 +376,17 @@ struct TxEntry {
 static TxEntry *gTxQueue;
 static TxEntry gTxScratch; /* Avoid ~17.4 KiB stack frame when flushTxQueue inlines into mpssWorkerMain. */
 static uint32_t gTxHead, gTxCount;
+
+static uint32_t drainTxQueue()
+{
+    if (!gTxLock) return 0u;
+    IOLockLock(gTxLock);
+    const uint32_t drained = gTxCount;
+    gTxHead = 0u;
+    __atomic_store_n(&gTxCount, 0u, __ATOMIC_RELEASE);
+    IOLockUnlock(gTxLock);
+    return drained;
+}
 
 static void (*gDataReceiver)(uint32_t mux, const uint8_t *ip, uint32_t len, uint32_t ip_version);
 static volatile uint32_t gSimSource;
@@ -916,9 +927,13 @@ static void pollSmp2p()
         gSmp2pTransitions++;
     }
     const bool fatalNow = (val & kSmp2pFatal) != 0u;
-    const bool wasFatal = (gSlave & kFatal) != 0u;
-    if (fatalNow) gSlave |= kFatal;
+    const bool wasFatal = (__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE) & kFatal) != 0u;
+    if (fatalNow) __atomic_fetch_or(&gSlave, kFatal, __ATOMIC_RELEASE);
     if (fatalNow && (!wasFatal || !gCrashReasonRead)) {
+        const uint32_t drained = drainTxQueue();
+        if (drained) {
+            IOLog("[sdx70] MPSS fatal: drained %u pending TX packet(s)\n", drained);
+        }
         readMpssCrashReason();
         scanIpaUcSmmuInfo();
         captureIpaCrashHwState();
@@ -1101,6 +1116,10 @@ static int qrtrEmit(uint32_t type, uint32_t local, uint32_t node, uint32_t port,
     if (!gTxQueue || !gTxLock || len > QCOM_SDX70_IPCRTR_INTENT_SIZE)
         return EMSGSIZE;
     IOLockLock(gTxLock);
+    if (!qcom_sdx70_tx_can_accept(__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE))) {
+        IOLockUnlock(gTxLock);
+        return ENETDOWN;
+    }
     if (gTxCount >= QCOM_SDX70_TX_QUEUE_SLOTS) {
         IOLockUnlock(gTxLock);
         return EAGAIN;
@@ -2053,6 +2072,7 @@ static void maybePublishWanRules()
     auto *v = native_ipa_publish;
     if (!v[0] || v[2] || gTxCount || !native_ipa_complete[17] || !native_ipa_config[4] ||
         !ipaDma.owner || !native_ipa_config[10] ||
+        !qcom_sdx70_tx_can_accept(__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE)) ||
         unsigned(native_ipa_config[10]) != ipaFilters.generation ||
         unsigned(v[10]) == ipaFilters.generation)
         return;
@@ -2066,6 +2086,7 @@ static void notifyWanRules()
     auto *v = native_ipa_notify;
     if (!v[0] || gIpaNotifyPendingGen || !native_ipa_publish[1] || gTxCount || !ipaSubscriber ||
         !gIpaHs.indication_sent || !native_ipa_host[1] || !native_ipa_init[17] ||
+        !qcom_sdx70_tx_can_accept(__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE)) ||
         native_ipa_publish[2] || native_ipa_publish[11] || !native_ipa_publish[10] ||
         unsigned(native_ipa_publish[10]) != ipaFilters.generation ||
         gIpaNotifyAckedGen == unsigned(native_ipa_publish[10]) || observeIpaAp())
@@ -2520,14 +2541,46 @@ static bool handleIpaFilters(const struct ci_msg &msg, uint32_t node, uint32_t p
         const int rc = marble_stage_filters(&next, &msg);
         native_ipa_filter[1] = rc;
         if (rc) {
-            IOLog("[sdx70] IPA 0x23 filter stage rejected rc=%d (live=%d)\n",
+            IOLog("[sdx70] IPA 0x23 filter stage rejected rc=%d (live=%d); replying QMI failure\n",
                   rc, alreadyPublished ? 1 : 0);
-            return false;
+            uint8_t response[32];
+            const uint16_t qerr = (rc == -4 || rc == -5)
+                ? MarbleQmiErrNotSupported : MarbleQmiErrMalformed;
+            const size_t n = marble_filter_error_reply(msg.txn, qerr, response, sizeof(response));
+            native_ipa_filter[4] = int32_t(n);
+            if (!n) return false;
+            v[16] = qrtrEmit(QCOM_QRTR_DATA, kIpaHostPort, node, port, response, uint32_t(n));
+            return !v[16];
         }
         const unsigned targetBank = alreadyPublished ? (gWanActiveBank ^ 1u) : 0u;
         unsigned used[4] = {};
         const int tableRc = stageWanRulesInto(next, targetBank, used);
-        if (!tableRc) {
+        if (tableRc) {
+            /* Never report 0x23 SUCCESS when tables failed to stage (since 0x24 will
+             * not be emitted): keep live WAN rules & ipaFilters intact and reply with
+             * an explicit QMI FAILURE response (TLV 0x02, no TLV 0x11). */
+            if (!alreadyPublished) {
+                native_ipa_config[5] = tableRc;
+                for (unsigned i = 0; i < 4u; ++i) native_ipa_config[6 + i] = 0;
+                native_ipa_config[10] = 0;
+            }
+            IOLog("[sdx70] IPA 0x23 table stage failed rc=%d count=%u (live=%d gen=%u); replying QMI failure\n",
+                  tableRc, next.count, alreadyPublished ? 1 : 0, ipaFilters.generation);
+            uint8_t response[32];
+            const uint16_t qerr = (tableRc == -3)
+                ? MarbleQmiErrNotSupported : MarbleQmiErrInternal;
+            const size_t n = marble_filter_error_reply(msg.txn, qerr, response, sizeof(response));
+            native_ipa_filter[4] = int32_t(n);
+            if (!n) return false;
+            v[16] = qrtrEmit(QCOM_QRTR_DATA, kIpaHostPort, node, port, response, uint32_t(n));
+            return !v[16];
+        }
+        uint8_t response[18 + 4 * MarbleRuleMax];
+        const size_t n = marble_filter_reply(&next, msg.txn, response, sizeof(response));
+        native_ipa_filter[4] = int32_t(n);
+        if (!n) return false;
+        v[16] = qrtrEmit(QCOM_QRTR_DATA, kIpaHostPort, node, port, response, uint32_t(n));
+        if (!v[16]) {
             ipaFilters = next;
             gWanStagedBank = targetBank;
             native_ipa_config[5] = 0;
@@ -2535,26 +2588,8 @@ static bool handleIpaFilters(const struct ci_msg &msg, uint32_t node, uint32_t p
             native_ipa_config[10] = int32_t(ipaFilters.generation);
             native_ipa_filter[2] = int32_t(ipaFilters.count);
             native_ipa_filter[3] = int32_t(ipaFilters.generation);
-        } else if (!alreadyPublished) {
-            ipaFilters = next;
-            native_ipa_config[5] = tableRc;
-            for (unsigned i = 0; i < 4u; ++i) native_ipa_config[6 + i] = 0;
-            native_ipa_config[10] = 0;
-            native_ipa_filter[2] = int32_t(ipaFilters.count);
-            native_ipa_filter[3] = int32_t(ipaFilters.generation);
-        } else {
-            /* Keep live WAN hardware tables & ipaFilters intact when an update uses
-             * equations not encoded by marble_ipa_rule(); still reply per QMI v01
-             * (ipa_qmi_service.c:174-204) so MPSS never stalls or bricks WAN. */
-            IOLog("[sdx70] IPA 0x23 update tables unsupported rc=%d count=%u; keeping active gen=%u\n",
-                  tableRc, next.count, ipaFilters.generation);
+            v[17] = v[17] + 1;
         }
-        uint8_t response[18 + 4 * MarbleRuleMax];
-        const size_t n = marble_filter_reply(&next, msg.txn, response, sizeof(response));
-        native_ipa_filter[4] = int32_t(n);
-        if (!n) return false;
-        v[16] = qrtrEmit(QCOM_QRTR_DATA, kIpaHostPort, node, port, response, uint32_t(n));
-        if (!v[16]) v[17] = v[17] + 1;
         return !v[16];
     }
     if (!empty || ((seen & 0x61u) != 0x20u && (seen & 0x61u) != 0x40u) || !native_ipa_init[17] || observeIpaAp())
@@ -2601,6 +2636,7 @@ static void sendIpaInitDriver(uint32_t node, uint32_t port, bool isRetry)
 static void pollIpaInitRetry()
 {
     if (!native_ipa_complete[0] || !native_ipa_host[1] || gRemoteNode == QCOM_QRTR_NODE_BROADCAST ||
+        !qcom_sdx70_tx_can_accept(__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE)) ||
         native_ipa_dma[4] != int32_t(QCOM_IPA_V55_INIT_REQ_LEN) || observeIpaAp())
         return;
     if (native_ipa_init[0] == 3 && !native_ipa_init[1]) {
@@ -2971,17 +3007,6 @@ static void sendInitialQrtrHello()
                     QRTR_TYPE_HELLO, body, sizeof(body));
 }
 
-static uint32_t drainTxQueue()
-{
-    if (!gTxLock) return 0u;
-    IOLockLock(gTxLock);
-    const uint32_t drained = gTxCount;
-    gTxHead = 0u;
-    __atomic_store_n(&gTxCount, 0u, __ATOMIC_RELEASE);
-    IOLockUnlock(gTxLock);
-    return drained;
-}
-
 static void onGlinkState(void *, QcomGlinkChannel *, int up)
 {
     if (!up) {
@@ -3038,6 +3063,13 @@ static void onGlinkRx(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t 
 
 static void flushTxQueue()
 {
+    if (!gTxQueue || !gTxLock) return;
+    if (qcom_sdx70_tx_should_drain(__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE),
+                                   __atomic_load_n(&gGlinkUp, __ATOMIC_ACQUIRE) ? uint8_t(1u) : uint8_t(0u),
+                                   gGlink.broken ? uint8_t(1u) : uint8_t(0u))) {
+        (void)drainTxQueue();
+        return;
+    }
     while (gTxQueue && gTxLock) {
         IOLockLock(gTxLock);
         if (!gTxCount) { IOLockUnlock(gTxLock); break; }
@@ -3269,14 +3301,17 @@ static void mpssWorkerMain(void *, wait_result_t)
         /* Flush outbound QRTR packets queued by CommCenter / IMS / SIM / radio queries in this turn. */
         flushTxQueue();
 
+        const bool mpssFatal = !qcom_sdx70_tx_can_accept(__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE));
         const uint32_t txPending = __atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE);
         const bool ipaBootPending =
+            !mpssFatal &&
             native_ipa_complete[0] != 0 &&
             native_ipa_host[1] != 0 &&
             ((native_ipa_init[0] == 3 && !native_ipa_init[1]) ||
              (native_ipa_init[0] == 4 && gIpaInitAttempts < 5u) ||
              (native_ipa_init[0] == 5 && native_ipa_init[17] && !native_ipa_publish[2] &&
               (!native_ipa_notify[7] || gIpaNotifyPendingGen != 0u ||
+               gIpaNotifyAckedGen != unsigned(native_ipa_publish[10]) ||
                (native_ipa_config[10] && native_ipa_config[10] != native_ipa_publish[10]))));
         const bool wanOpen =
             native_xigua_wan[1] == 5u && !native_xigua_wan[2] && baseband.published;
@@ -3292,6 +3327,7 @@ static void mpssWorkerMain(void *, wait_result_t)
             wanOpen ? uint8_t(1u) : uint8_t(0u),
             wanTxInflight ? uint8_t(1u) : uint8_t(0u),
             qcom_sdx70_wan_burst_active(nowMs, wanLastActivityMs),
+            mpssFatal ? uint8_t(1u) : uint8_t(0u),
         };
         (void)waitForWake(qcom_sdx70_worker_timeout_ms(&ws));
     }
