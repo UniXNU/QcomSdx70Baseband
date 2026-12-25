@@ -13,12 +13,23 @@ struct MarbleFilterCache {
 static inline int marble_stage_filters(struct MarbleFilterCache *cache,
                                        const struct ci_msg *msg) {
     const uint8_t *lists[3]={0,0,0};
+    unsigned scalar_seen=0;
     for (unsigned i=0;i<msg->tlv_len;) {
         if (msg->tlv_len-i<4) return -1;
         const uint8_t *p=msg->tlv+i;
         unsigned n=p[1]+256u*p[2];
+        if (n>msg->tlv_len-i-3) return -2;
+        // Optional QMI v01 scalar TLVs per ipa3_install_fltr_rule_req_msg_data_v01_ei:
+        // 0x11 source_pipe_index, 0x12 num_ipv4_filters, 0x13 num_ipv6_filters (all u32).
+        if (p[0]>=0x11 && p[0]<=0x13) {
+            unsigned bit=1u<<(p[0]-0x11u);
+            if ((scalar_seen&bit) || n!=4u) return -2;
+            scalar_seen|=bit;
+            i+=3+n;
+            continue;
+        }
         unsigned k=p[0]==0x15?0:p[0]==0x14?1:p[0]==0x17?2:3;
-        if (k==3 || lists[k] || n>msg->tlv_len-i-3 || !n ||
+        if (k==3 || lists[k] || !n ||
             p[3]>MarbleRuleMax || n!=1u+p[3]*(k?4u:MarbleRuleSize)) return -2;
         lists[k]=p+3;
         i+=3+n;

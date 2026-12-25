@@ -18,9 +18,10 @@ static bool mwControl() {
     return xiguaAdmitted && xiguaOwner && gBasebandConfigured && ipaDma.owner &&
         native_ipa_dma[6] == MwArena && native_ipa_gsi[0] == 3 &&
         native_ipa_ap[0] == 6 && !native_ipa_ap[11] && !native_ipa_ap[12] &&
-        native_ipa_notify[7] && !native_ipa_publish[11] && ipaFilters.count &&
-        unsigned(native_ipa_notify[4]) == ipaFilters.generation &&
-        unsigned(native_ipa_publish[10]) == ipaFilters.generation &&
+        native_ipa_notify[7] && !native_ipa_publish[2] && !native_ipa_publish[11] &&
+        native_ipa_publish[10] > 0 &&
+        unsigned(native_ipa_notify[4]) <= ipaFilters.generation &&
+        unsigned(native_ipa_publish[10]) <= ipaFilters.generation &&
         mwReady(native_xigua_data) && !(gSlave & kFatal);
 }
 
