@@ -242,7 +242,7 @@ static void qrtr_send_why(struct qrtr_state *q, const char *why, uint32_t node, 
   if (count == 0u || (count > 2u && (count & (count - 1u)))) return;
   printf("COACHZ qrtr: %s node %u port %u pending %u (%u)\n", why, node, port, pending, count);
   if (why[0] == 't' && (++dumps <= 2u || !(dumps & (dumps - 1u)))) {
-    char slots[QRTR_MAX_FLOWS * 26u];
+    char slots[512];
     uint32_t at = 0;
     for (uint32_t i = 0; i < QRTR_MAX_FLOWS; i++) {
       const struct qrtr_flow *fl = &q->flow[i];
@@ -296,6 +296,33 @@ static struct qrtr_flow *flow_find(struct qrtr_state *q, uint32_t node, uint32_t
     free_slot->port = port;
     free_slot->pending = 0;
     return free_slot;
+}
+
+/* Match Linux net/qrtr/af_qrtr.c: release per-destination TX flow state when the remote port or node goes away. */
+static void flow_remove(struct qrtr_state *q, uint32_t node, uint32_t port)
+{
+    if (!q) return;
+    for (uint32_t i = 0; i < QRTR_MAX_FLOWS; i++) {
+        struct qrtr_flow *f = &q->flow[i];
+        if (f->used && f->node == node && f->port == port) {
+            f->used = 0;
+            f->pending = 0;
+            f->blocked_logged = 0;
+        }
+    }
+}
+
+static void flow_remove_node(struct qrtr_state *q, uint32_t node)
+{
+    if (!q) return;
+    for (uint32_t i = 0; i < QRTR_MAX_FLOWS; i++) {
+        struct qrtr_flow *f = &q->flow[i];
+        if (f->used && f->node == node) {
+            f->used = 0;
+            f->pending = 0;
+            f->blocked_logged = 0;
+        }
+    }
 }
 
 /* The peer freed the credit for one destination. The RESUME_TX body names that destination, and the count for it
@@ -581,6 +608,7 @@ void qrtr_receive(struct qrtr_state *q, const void *data, uint32_t length)
         const uint32_t node = rd32(body + 12);
         const uint32_t port = rd32(body + 16);
         server_remove(q, service, instance);
+        flow_remove(q, node, port);
         if (q->del_server_fn) q->del_server_fn(q->context, service, instance, node, port);
         return;
     }
@@ -615,7 +643,16 @@ void qrtr_receive(struct qrtr_state *q, const void *data, uint32_t length)
         if (q->lookup_fn) q->lookup_fn(q->context, service, instance, src_node);
         return;
     }
-    /* BYE, DEL_CLIENT, PING and the lookups need no answer here. */
+    if (type == QRTR_TYPE_DEL_CLIENT) {
+        if (size >= QRTR_CTRL_LEN) flow_remove(q, rd32(body + 4), rd32(body + 8));
+        else q->malformed++;
+        return;
+    }
+    if (type == QRTR_TYPE_BYE) {
+        flow_remove_node(q, src_node);
+        return;
+    }
+    /* PING and DEL_LOOKUP need no answer here. */
     (void)dst_node;
 }
 

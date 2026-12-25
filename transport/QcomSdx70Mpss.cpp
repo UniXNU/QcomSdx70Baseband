@@ -3108,9 +3108,16 @@ static void flushTxQueue()
         } else if (rc == QRTR_SEND_FLOW_BLOCKED && gTxScratch.type == QCOM_QRTR_DATA) {
             qcom_sdx70_txq_dest_add(skipped, &skippedCount, QCOM_SDX70_TX_QUEUE_SLOTS,
                                     gTxScratch.node, gTxScratch.port);
-        } else {
-            /* GLINK transport busy (no TX intent / FIFO space) or link error: stop pass. */
+        } else if (rc == QRTR_SEND_LINK_BUSY) {
+            /* GLINK transport busy (no TX intent / FIFO space): keep queued and retry on wake. */
             break;
+        } else {
+            /* Permanent per-packet QRTR_SEND_ERR (e.g. invalid size or rejected pre-send):
+             * drop this entry so it can never head-of-line deadlock the 64-slot TX queue. */
+            IOLockLock(gTxLock);
+            (void)qcom_sdx70_txq_remove_seq(&gTxState, pickPos, gTxScratch.seq);
+            __atomic_store_n(&gTxQueued, gTxState.count, __ATOMIC_RELEASE);
+            IOLockUnlock(gTxLock);
         }
     }
     for (uint32_t i = 0u; i < skippedCount; i++)

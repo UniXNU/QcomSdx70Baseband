@@ -4338,6 +4338,83 @@ static void test_poll_non_starvation_and_wds_attach_profile(void)
 }
 #endif
 
+static void test_qrtr_flow_leak_and_err_eviction(void)
+{
+    struct Pr23LinkCtx lc;
+    memset(&lc, 0, sizeof(lc));
+    struct qrtr_state *q = (struct qrtr_state *)calloc(1, sizeof(*q));
+    CHECK(q != NULL);
+    if (!q) return;
+    qrtr_init(q, QRTR_LOCAL_NODE, pr23_fake_link_send, NULL, &lc);
+    q->hello_sent = 1;
+    q->remote_node = 0u;
+    q->remote_node_known = 1;
+
+    /* 1. Send 1 packet (< QRTR_TX_FLOW_LOW=5, so no RESUME_TX ever arrives) to 100 distinct ports:
+     *    previously QRTR_MAX_FLOWS=48 overflowed on port 49 with "table full" -> QRTR_SEND_ERR! */
+    uint8_t dummy[8] = { 0, 1, 0, 2, 0, 0, 0, 0 };
+    for (uint32_t port = 1000u; port < 1100u; port++) {
+        CHECK(qrtr_send_data(q, 0x4001u, 0u, port, dummy, sizeof(dummy)) == 0);
+        CHECK(qrtr_flow_pending(q, 0u, port) == 1u);
+    }
+    CHECK(q->dropped == 0u);
+
+    /* 2. DEL_CLIENT frees the exact (node, port) flow slot (Linux net/qrtr/af_qrtr.c) */
+    uint8_t pkt[QRTR_HDR_LEN + QRTR_CTRL_LEN];
+    memset(pkt, 0, sizeof(pkt));
+    pr23_wr32(pkt + 0, QRTR_PROTO_VER_1);
+    pr23_wr32(pkt + 4, QRTR_TYPE_DEL_CLIENT);
+    pr23_wr32(pkt + 8, 0u);
+    pr23_wr32(pkt + 12, QRTR_PORT_CTRL);
+    pr23_wr32(pkt + 20, QRTR_CTRL_LEN);
+    pr23_wr32(pkt + 24, QRTR_LOCAL_NODE);
+    pr23_wr32(pkt + 28, QRTR_PORT_CTRL);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 0, QRTR_TYPE_DEL_CLIENT);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 4, 0u);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 8, 1050u);
+    qrtr_receive(q, pkt, sizeof(pkt));
+    CHECK(qrtr_flow_pending(q, 0u, 1050u) == 0xffffffffu);
+    CHECK(qrtr_flow_pending(q, 0u, 1051u) == 1u);
+
+    /* 3. DEL_SERVER frees the (node, port) flow slot */
+    memset(pkt, 0, sizeof(pkt));
+    pr23_wr32(pkt + 0, QRTR_PROTO_VER_1);
+    pr23_wr32(pkt + 4, QRTR_TYPE_DEL_SERVER);
+    pr23_wr32(pkt + 8, 0u);
+    pr23_wr32(pkt + 12, QRTR_PORT_CTRL);
+    pr23_wr32(pkt + 20, QRTR_CTRL_LEN);
+    pr23_wr32(pkt + 24, QRTR_LOCAL_NODE);
+    pr23_wr32(pkt + 28, QRTR_PORT_CTRL);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 0, QRTR_TYPE_DEL_SERVER);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 4, 42u);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 8, 0u);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 12, 0u);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 16, 1051u);
+    qrtr_receive(q, pkt, sizeof(pkt));
+    CHECK(qrtr_flow_pending(q, 0u, 1051u) == 0xffffffffu);
+    CHECK(qrtr_flow_pending(q, 0u, 1052u) == 1u);
+
+    /* 4. BYE frees all flows for src_node without touching other nodes */
+    CHECK(qrtr_send_data(q, 0x4001u, 3u, 77u, dummy, sizeof(dummy)) == 0);
+    CHECK(qrtr_flow_pending(q, 3u, 77u) == 1u);
+    memset(pkt, 0, sizeof(pkt));
+    pr23_wr32(pkt + 0, QRTR_PROTO_VER_1);
+    pr23_wr32(pkt + 4, QRTR_TYPE_BYE);
+    pr23_wr32(pkt + 8, 0u);
+    pr23_wr32(pkt + 12, QRTR_PORT_CTRL);
+    pr23_wr32(pkt + 20, QRTR_CTRL_LEN);
+    pr23_wr32(pkt + 24, QRTR_LOCAL_NODE);
+    pr23_wr32(pkt + 28, QRTR_PORT_CTRL);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 0, QRTR_TYPE_BYE);
+    qrtr_receive(q, pkt, sizeof(pkt));
+    CHECK(qrtr_flow_pending(q, 0u, 1000u) == 0xffffffffu);
+    CHECK(qrtr_flow_pending(q, 0u, 1099u) == 0xffffffffu);
+    CHECK(qrtr_flow_pending(q, 3u, 77u) == 1u);
+
+    free(q);
+    if (!failures) printf("PASS QRTR Flow Table Capacity (256), DEL_CLIENT/DEL_SERVER/BYE Cleanup\n");
+}
+
 int main(void)
 {
     test_control_context_64bit();
@@ -4359,6 +4436,7 @@ int main(void)
     test_uim_coldboot_provisioning_and_recovery();
     test_iccid_validation_and_carrier_nas_resume();
     test_qrtr_del_client_and_non_hol_txq();
+    test_qrtr_flow_leak_and_err_eviction();
 #ifdef __cplusplus
     test_wan_open_and_second_filter_rule();
     test_ims_verify_stop_and_dsds_and_voice();
