@@ -206,11 +206,15 @@ static void test_ipa_v55(void)
     CHECK(qcom_ipa_v55_sram_guards(sram, QCOM_IPA_V55_SHARED_SIZE, sm8550_flavor, sm8550_shared, 0) > 0);
     free(sram);
 
-    /* SM8550 IPA v5.5 HW init register constants (ipa_reg-v5.5.c & ipa_data-v5.5.c) */
-    CHECK(QCOM_IPA_V55_QSB_MAX_READS == 0x8cu);
+    /* SM8550 IPA v5.5 HW init register constants (SM8550 dataipa ipa_utils.c & ipahal_reg.c) */
+    CHECK(QCOM_IPA_V55_QSB_MAX_WRITES == 0x8cu);
+    CHECK(QCOM_IPA_V55_QSB_MAX_READS == 0x0u);
     CHECK(QCOM_IPA_COMP_CFG_GSI_INORDER_DIS == 0x180u);
     CHECK(QCOM_IPA_V55_IDLE_DEBOUNCE_THRESH == 256u);
     CHECK(QCOM_IPA_V55_ROUTE_DEFAULT == 0x1010u);
+    CHECK(QCOM_IPA_ENDP_INIT_CTRL_STATUS == 0x68u);
+    CHECK(QCOM_IPA_ENDP_INIT_PROD_CFG == 0x6cu);
+    CHECK(QCOM_IPA_V55_WAN_TX_STATUS == 0x22du);
 
     /* GSI 3.0 EE0 rings: CMD_TX(12,14), LAN_RX(13,16), WAN_TX(11,2), WAN_RX(1,24) */
     struct QcomGsiRing rings[4];
@@ -222,16 +226,34 @@ static void test_ipa_v55(void)
     CHECK(rings[3].channel == 1u  && rings[3].endpoint == 24u && rings[3].tx == 0u);
     CHECK(QCOM_IPA_V55_EP_MODEM_AP_RX == 22u && QCOM_IPA_V55_EP_WAN_RX == 24u);
     CHECK(QCOM_IPA_REG_IRQ_STTS == 0x0000c008u);
-    /* APPS_WAN_CONS (ep 24) must select IPA_v5_5_GROUP_DL = 1 at ENDP_INIT_RSRC_GRP (+0x38 = 56). */
+    /* APPS_WAN_PROD (ep 2) must route exception status to Q6_WAN_CONS (22) with STATUS_PKT_SUPPRESS=1
+     * at ENDP_STATUS_n (+0x40 = 64 -> 0x22d, per SM8550 dataipa ipa_dp.c:5717-5728). */
     {
-        unsigned found_rsrc = 0u;
+        unsigned found_status = 0u;
+        for (unsigned i = 0; i < sizeof(mwProducer) / sizeof(*mwProducer); ++i) {
+            if (mwProducer[i].offset == 64u) {
+                CHECK(mwProducer[i].value == 0x22du);
+                found_status++;
+            }
+        }
+        CHECK(found_status == 1u);
+    }
+    /* APPS_WAN_CONS (ep 24) must select IPA_v5_5_GROUP_DL = 1 at ENDP_INIT_RSRC_GRP (+0x38 = 56)
+     * and TX_SEL = IPA_TX_INSTANCE_DL = 1 at IPA_ENDP_INIT_PROD_CFG_n (+0x6c = 108). */
+    {
+        unsigned found_rsrc = 0u, found_prod_cfg = 0u;
         for (unsigned i = 0; i < sizeof(mwConsumer) / sizeof(*mwConsumer); ++i) {
             if (mwConsumer[i].offset == 56u) {
                 CHECK(mwConsumer[i].value == 1u);
                 found_rsrc++;
             }
+            if (mwConsumer[i].offset == QCOM_IPA_ENDP_INIT_PROD_CFG) {
+                CHECK(mwConsumer[i].value == QCOM_IPA_V55_TX_INSTANCE_DL);
+                found_prod_cfg++;
+            }
         }
         CHECK(found_rsrc == 1u);
+        CHECK(found_prod_cfg == 1u);
     }
 
     /* IPA v5.5 INIT_DRIVER QMI message TLVs (cold boot omits TLV 0x18 is_ssr_bootup) */

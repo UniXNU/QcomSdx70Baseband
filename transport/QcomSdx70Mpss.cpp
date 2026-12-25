@@ -1548,6 +1548,9 @@ static int prepareGsiRings()
               rd(ipaGsi, QcomGsiStatus), channels, events);
         return -ENOTSUP;
     }
+    /* Clear stale POR garbage in GSI_EE_0_ERROR_LOG (0x25240) per SM8550 dataipa gsi.c:1716-1717
+     * and upstream Linux drivers/net/ipa/gsi.c:2089-2090 so runtime GSI errors are unambiguous. */
+    wr(ipaGsi, QcomGsiErrorLog, 0u);
     v[13] = 0;
     v[14] = 0;
     for (unsigned i = 0; i < 4u; ++i) {
@@ -1662,7 +1665,8 @@ static void ipaCommandSnapshot()
     v[10] = int32_t(rd(ipaGsi, r.ch_context + 0x10u));
     v[11] = int32_t(rd(ipaGsi, r.ev_context + 0x10u));
     v[12] = int32_t(rd(ipaConfig, QCOM_IPA_REG_ENDP_BASE + QCOM_IPA_REG_ENDP_STRIDE * QCOM_IPA_V55_EP_CMD_TX));
-    v[13] = int32_t(rd(ipaConfig, QCOM_IPA_REG_ENDP_BASE + QCOM_IPA_REG_ENDP_STRIDE * QCOM_IPA_V55_EP_CMD_TX + 0x64u));
+    v[13] = int32_t(rd(ipaConfig, QCOM_IPA_REG_ENDP_BASE + QCOM_IPA_REG_ENDP_STRIDE * QCOM_IPA_V55_EP_CMD_TX +
+                                  QCOM_IPA_ENDP_INIT_CTRL_STATUS));
     v[14] = int32_t(rd(ipaGsi, QcomGsiGlobIrq));
     v[15] = int32_t(rd(ipaGsi, QcomGsiErrorLog));
 }
