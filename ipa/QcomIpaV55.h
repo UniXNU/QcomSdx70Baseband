@@ -81,6 +81,15 @@ extern "C" {
 #define QCOM_IPA_REG_DST_RSRC_BASE        0x0600u
 #define QCOM_IPA_REG_ENDP_BASE            0x1000u
 #define QCOM_IPA_REG_ENDP_STRIDE          0x0080u
+/* IPA v5.5 per-endpoint sub-offsets shifted +4 B from v5.0 (SM8550 dataipa ipahal_reg.c:5161-5178):
+ *   IPA_ENDP_INIT_CTRL_STATUS_n = 0x1068 (+0x68), IPA_ENDP_INIT_PROD_CFG_n = 0x106C (+0x6c). */
+#define QCOM_IPA_ENDP_INIT_CTRL_STATUS    0x0068u
+#define QCOM_IPA_ENDP_INIT_PROD_CFG       0x006cu
+#define QCOM_IPA_V55_TX_INSTANCE_UL       0u
+#define QCOM_IPA_V55_TX_INSTANCE_DL       1u
+/* SM8550 dataipa ipa_dp.c:5717-5728 + ipahal_reg.c:680-697,5145-5147 + ipa_reg-v5.5.c:445-452:
+ * APPS_WAN_PROD (ep 2) ENDP_STATUS_n (+0x40): STATUS_EN=1 | STATUS_ENDP=22 (Q6_WAN_CONS) | STATUS_PKT_SUPPRESS=1. */
+#define QCOM_IPA_V55_WAN_TX_STATUS        (1u | (QCOM_IPA_V55_EP_MODEM_AP_RX << 1) | (1u << 9))
 /* AP EE0 IPA_IRQ_STTS (0xc008 + 0x1000 * GSI_EE_AP, torvalds/linux ipa_reg-v5.5.c:483). */
 #define QCOM_IPA_REG_IRQ_STTS             0x0000c008u
 
@@ -136,10 +145,13 @@ static const uint32_t qcom_ipa_v55_rsrc_dst[QCOM_IPA_V55_DST_RSRC_TYPES][QCOM_IP
     { QCOM_IPA_RSRC_PACK(0, 63, 0, 63), QCOM_IPA_RSRC_PACK(0, 0, 0, 0), QCOM_IPA_RSRC_PACK(0, 0, 0, 0), QCOM_IPA_RSRC_PACK(0, 0, 0, 0) },
 };
 
-/* QSB master limits (GEN_QMB_0 DDR reads=12 in bits 3:0, GEN_QMB_1 PCIe reads=8 in bits 7:4;
- * verified against torvalds/linux/drivers/net/ipa/reg/ipa_reg-v5.5.c & ipa_data-v5.5.c). */
-#define QCOM_IPA_V55_QSB_MAX_WRITES     0x00000000u
-#define QCOM_IPA_V55_QSB_MAX_READS      ((12u) | (8u << 4))
+/* QSB master limits (SM8550 dataipa ipa_utils.c:1017-1021,1055-1056,7623-7633):
+ *   [IPA_5_5][DDR]  = { ot_reads=16 (4-bit 0 = unlimited), ot_writes=12, ot_read_beats=0 }
+ *   [IPA_5_5][PCIE] = { ot_reads=16 (4-bit 0 = unlimited), ot_writes=8,  ot_read_beats=0 }
+ *   IPA_QSB_MAX_WRITES (0x70): GEN_QMB_0 (DDR)=12 in bits 3:0, GEN_QMB_1 (PCIe)=8 in bits 7:4.
+ *   IPA_QSB_MAX_READS  (0x74): 0 (unlimited on both masters; 16 & 0xf == 0). */
+#define QCOM_IPA_V55_QSB_MAX_WRITES     ((12u) | (8u << 4))
+#define QCOM_IPA_V55_QSB_MAX_READS      0x00000000u
 
 /* IPA v5.5 SRAM local memory region offsets (relative to QCOM_IPA_V55_SHARED_BASE) */
 #define QCOM_IPA_SRAM_UC_EVENT_RING     0x0000u

@@ -35,13 +35,20 @@ static_assert(MwTxBase + MwTxCount * MwTxStride <= MwRxBase && MwArena <= 0x2000
 
 struct MwRegister { unsigned offset, value; };
 
+/* Official SM8550 dataipa (ipa_dp.c:5717-5728, ipahal_reg.c:680-697): APPS_WAN_PROD (ep 2)
+ * sets ENDP_STATUS_n (+0x40 = 64) to STATUS_EN=1, STATUS_ENDP=22 (Q6_WAN_CONS),
+ * STATUS_PKT_SUPPRESS=1 (0x22d) so exception packets route to Q6 instead of unstarted ep 16
+ * while normal filtered UL traffic suppresses status headers. */
 static const struct MwRegister mwProducer[] = {
-    {8,0},{12,0},{16,0x44},{20,1},{32,0},{36,0},{52,0},{56,0},{60,4},{64,0}
+    {8,0},{12,0},{16,0x44},{20,1},{32,0},{36,0},{52,0},{56,0},{60,4},{64,QCOM_IPA_V55_WAN_TX_STATUS}
 };
-/* Official SM8550 dataipa [IPA_5_5][IPA_CLIENT_APPS_WAN_CONS] (ipa_utils.c:5308-5314)
- * assigns ep 24 (ch 1) to IPA_v5_5_GROUP_DL = 1 (ENDP_INIT_RSRC_GRP at +0x38 = 56). */
+/* Official SM8550 dataipa [IPA_5_5][IPA_CLIENT_APPS_WAN_CONS] (ipa_utils.c:5308-5314,
+ * 8310-8314, 8566-8579; ipahal_reg.c:2011-2065, 5176-5178) assigns ep 24 (ch 1) to
+ * IPA_v5_5_GROUP_DL = 1 (ENDP_INIT_RSRC_GRP at +0x38 = 56) and TX_SEL = IPA_TX_INSTANCE_DL = 1
+ * (IPA_ENDP_INIT_PROD_CFG_n at +0x6c = 108) for the IPA v5.5 DL TX wrapper. */
 static const struct MwRegister mwConsumer[] = {
-    {8,0},{16,0x2800c4},{20,0xb},{24,0xff000000},{36,0},{44,0},{56,1},{64,0}
+    {8,0},{16,0x2800c4},{20,0xb},{24,0xff000000},{36,0},{44,0},{56,1},{64,0},
+    {QCOM_IPA_ENDP_INIT_PROD_CFG,QCOM_IPA_V55_TX_INSTANCE_DL}
 };
 /* AP WAN consumer uses generator 1 (1 ms) with 31 ms head-of-line timeout.
  * IPA v5.5 QTIME_TIMESTAMP_CFG (0x4ac): bits 7:0 are reserved RO=0 (DPL fields
