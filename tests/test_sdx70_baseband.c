@@ -52,6 +52,12 @@
 #include "../commcenter/MarblePdc.h"
 #define QCOM_UIM_RECOVERY_HOST_PURE 1
 #include "../commcenter/CommCenterUimRecovery.inc"
+#include "../commcenter/coachz_bb_channels.h"
+#include "../commcenter/QcomModemServiceState.h"
+#include "../commcenter/XiguaNasControlLifetime.h"
+#include "../commcenter/XiguaNasPlmnName.h"
+#include "../commcenter/XiguaNasImsPref.h"
+#include "../commcenter/XiguaBasebandControlContext.h"
 #endif
 
 static int failures;
@@ -3110,6 +3116,448 @@ static void test_tftp_rfs_protocol_compliance(void)
     if (!failures) printf("PASS TFTP RFC 2347/7440 + RFS (unlink, rsize/seek, wsize=1, dedup, 0-byte)\n");
 }
 
+#ifdef __cplusplus
+extern "C" {
+volatile int32_t native_xigua_nas[16] = { 1 };
+volatile int32_t native_xigua_nas2[16] = { 1 };
+volatile int32_t native_xigua_nas_routes[2][12] = {};
+volatile int32_t native_xigua_voice[40] = {};
+volatile int32_t native_xigua_voice2[40] = {};
+volatile uint32_t native_xigua_frames[12] = {};
+}
+
+/* Isolated harness exercising the real commcenter/MarbleNasBridge.inc
+ * (+ MarbleNasState.inc + MarbleNasOwner.inc) and commcenter/MarbleCarrier.inc
+ * (+ MarbleLineInfo.inc + MarbleSimState.inc) against live cold-boot flows. */
+namespace carrier_nas_test_harness {
+struct PushedFrame {
+    uint32_t channel;
+    uint32_t len;
+    uint8_t data[512];
+};
+struct TxPacket {
+    uint32_t local_port, node, port, len;
+    uint8_t data[256];
+};
+struct FakeEsim { uint8_t freeze, route_failed; };
+
+static struct cbq_bridge bb_qmux;
+static XiguaBasebandControlContext bb_native_control;
+static FakeEsim bb_esim;
+static uint8_t bb_act_known;
+static uint32_t bb_activations;
+static uint8_t bb_out[4096];
+static uint32_t gNowMs = 10000u;
+static int gFakeLockStorage = 1;
+static void *bb_lock = &gFakeLockStorage;
+static bool gCellularVoice[2] = {};
+static PushedFrame gPushed[64];
+static unsigned gPushedCount = 0u;
+static TxPacket gTx[32];
+static unsigned gTxCount = 0u;
+
+static inline uint32_t bb_now_ms() { return gNowMs; }
+static inline void IOLockLock(void *) {}
+static inline void IOLockUnlock(void *) {}
+static inline void *IOMallocData(size_t sz) { return calloc(1u, sz); }
+static inline bool mtCellularVoice(unsigned sub, uint32_t) { return sub < 2u && gCellularVoice[sub]; }
+static void mnQueued(unsigned channel, uint8_t *frame, unsigned n);
+
+static void bb_push(uint32_t channel, const uint8_t *data, uint32_t len)
+{
+    if (gPushedCount < 64u) {
+        auto &f = gPushed[gPushedCount++];
+        f.channel = channel;
+        f.len = len <= sizeof(f.data) ? len : (uint32_t)sizeof(f.data);
+        if (f.len) memcpy(f.data, data, f.len);
+        if (channel == CBH_QMUX1 || channel == CBH_QMUX2)
+            mnQueued(channel == CBH_QMUX2, f.data, f.len);
+    }
+}
+
+static bool bb_queue_tx(uint32_t local_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t len)
+{
+    if (gTxCount >= 32u || !data || len > sizeof(gTx[0].data)) return false;
+    auto &t = gTx[gTxCount++];
+    t.local_port = local_port;
+    t.node = node;
+    t.port = port;
+    t.len = len;
+    memcpy(t.data, data, len);
+    return true;
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#include "../commcenter/MarbleNasBridge.inc"
+#include "../commcenter/MarbleCarrier.inc"
+#pragma clang diagnostic pop
+
+static void reset_env()
+{
+    cbq_init(&bb_qmux);
+    bb_native_control = { 1ull, 0ull, 1u };
+    bb_esim = {};
+    bb_act_known = 0u;
+    bb_activations = 0u;
+    gNowMs = 10000u;
+    gCellularVoice[0] = gCellularVoice[1] = false;
+    gPushedCount = 0u;
+    gTxCount = 0u;
+    memset(gPushed, 0, sizeof(gPushed));
+    memset(gTx, 0, sizeof(gTx));
+    memset((void *)native_xigua_nas, 0, sizeof(native_xigua_nas));
+    memset((void *)native_xigua_nas2, 0, sizeof(native_xigua_nas2));
+    memset((void *)native_xigua_nas_routes, 0, sizeof(native_xigua_nas_routes));
+    memset((void *)native_xigua_carrier, 0, sizeof(native_xigua_carrier));
+    memset((void *)native_xigua_socket_cookie, 0, sizeof(native_xigua_socket_cookie));
+    memset((void *)native_xigua_confirmed_empty, 0, sizeof(native_xigua_confirmed_empty));
+    native_xigua_nas_starting = 0u;
+    native_xigua_nas[0] = 1;
+    native_xigua_nas2[0] = 1;
+    CHECK(mnAllocate());
+    memset(mnStorage, 0, sizeof(*mnStorage));
+    mnStorage->relay_serial = kNasRelayBase;
+    memset(mnGeneration, 0, sizeof(mnGeneration));
+    memset(mnBindUnavailable, 0, sizeof(mnBindUnavailable));
+    memset(mnInterest, 0, sizeof(mnInterest));
+    memset(bb_nas_client_sub, 0, sizeof(bb_nas_client_sub));
+    memset(mnPresentation, 0, sizeof(mnPresentation));
+    bb_carrier_reset();
+    cbq_server_new(&bb_qmux, kNasService, 1u, 0u, 200u);
+    cbq_server_new(&bb_qmux, CBD_SVC_UIM, 1u, 0u, 201u);
+}
+
+static void release_env()
+{
+    if (mnStorage) {
+        free(mnStorage);
+        mnStorage = nullptr;
+    }
+}
+
+static unsigned alloc_host_client(uint8_t channel, uint8_t service, uint8_t cid)
+{
+    for (unsigned i = 0; i < CBQ_MAX_CLIENTS; ++i) {
+        if (!bb_qmux.client[i].used) {
+            bb_qmux.client[i] = { 1u, channel, service, cid, (uint8_t)cbq_private_service(service), 0u };
+            bb_qmux.generation[i]++;
+            return i;
+        }
+    }
+    return CBQ_MAX_CLIENTS;
+}
+
+static void setup_active_owner(unsigned sub, uint32_t route, uint64_t cookie)
+{
+    __atomic_store_n(native_xigua_socket_cookie + sub, cookie, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_xigua_nas_routes[sub][0], (int32_t)route, __ATOMIC_RELEASE);
+    const int oslot = cbq_client_alloc(&bb_qmux, CBQ_INTERNAL, kNasService);
+    CHECK(oslot >= 0);
+    if (oslot < 0) return;
+    auto &o = bb_nas_state.owners[sub];
+    o = {};
+    o.epoch = bb_native_control.epoch;
+    o.route = route;
+    o.owner_generation = bb_qmux.generation[oslot];
+    qm_nas_init(&o.client, CBQ_PORT_BASE + (unsigned)oslot, 0u, 200u, o.epoch, sub);
+    o.client.bound = true;
+    o.registered = true;
+    o.plmn_valid = true;
+    o.plmn_mcc = 460u;
+    o.plmn_mnc = 0u;
+    o.opname_queried = true;
+    o.due = gNowMs + kNasRefresh;
+}
+} /* namespace carrier_nas_test_harness */
+#endif
+
+/* ------------------------------------------------------------------ 12. Hex ICCID validation & NAS resume */
+static void test_iccid_validation_and_carrier_nas_resume(void)
+{
+    /* 1. Pure C11/C++17 ITU-T E.118 + hex ICCID validation */
+    const uint8_t ef_cmcc[CBD_ICCID_BYTES] = { 0x98, 0x68, 0x00, 0x0e, 0x71, 0x62, 0xaf, 0x30, 0x50, 0x61 };
+    const uint8_t expect_cmcc[CBD_ICCID_BYTES] = { 0x89, 0x86, 0x00, 0xe0, 0x17, 0x26, 0xfa, 0x03, 0x05, 0x16 };
+    const uint8_t ef_dec20[CBD_ICCID_BYTES] = { 0x98, 0x68, 0x10, 0x32, 0x54, 0x76, 0x98, 0x10, 0x32, 0x54 };
+    const uint8_t ef_dec19[CBD_ICCID_BYTES] = { 0x98, 0x10, 0x14, 0x30, 0x12, 0x11, 0x81, 0x15, 0x70, 0xf2 };
+    const uint8_t ef_dec18[CBD_ICCID_BYTES] = { 0x98, 0x44, 0x01, 0x21, 0x43, 0x65, 0x87, 0x09, 0x21, 0xff };
+    uint8_t out[CBD_ICCID_BYTES];
+
+    memset(out, 0xaa, sizeof(out));
+    CHECK(cbd_iccid_from_ef(ef_cmcc, sizeof(ef_cmcc), out) == 1);
+    CHECK(memcmp(out, expect_cmcc, sizeof(expect_cmcc)) == 0);
+    CHECK(cbd_iccid_valid(out) == 1);
+
+    CHECK(cbd_iccid_from_ef(ef_dec20, sizeof(ef_dec20), out) == 1);
+    CHECK(out[0] == 0x89u && out[1] == 0x86u && out[2] == 0x01u && out[9] == 0x45u);
+    CHECK(cbd_iccid_from_ef(ef_dec19, sizeof(ef_dec19), out) == 1);
+    CHECK(out[0] == 0x89u && out[1] == 0x01u && out[2] == 0x41u && out[9] == 0x2fu);
+    CHECK(cbd_iccid_from_ef(ef_dec18, sizeof(ef_dec18), out) == 1);
+    CHECK(out[0] == 0x89u && out[1] == 0x44u && out[2] == 0x10u && out[9] == 0xffu);
+
+    /* Reject invalid ICCIDs and keep caller buffer untouched */
+    const uint8_t bad_cases[][CBD_ICCID_BYTES] = {
+        { 0x89, 0x68, 0x00, 0x0e, 0x71, 0x62, 0xaf, 0x30, 0x50, 0x61 }, /* wrong MII (0x98 after swap) */
+        { 0x00, 0x68, 0x00, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34 }, /* MII 0x00 */
+        { 0x98, 0xa8, 0x00, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34 }, /* non-decimal lo in byte 1 (0x8a) */
+        { 0x98, 0x6b, 0x00, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34 }, /* non-decimal hi in byte 1 (0xb6) */
+        { 0x98, 0x68, 0xf0, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34 }, /* non-decimal lo in byte 2 (0x0f) */
+        { 0x98, 0x68, 0x0e, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34 }, /* non-decimal hi in byte 2 (0xe0) */
+        { 0x98, 0x68, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* all-0x00 tail */
+        { 0x98, 0x68, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, /* all-0xff tail */
+        { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* blank EF */
+        { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, /* erased EF */
+    };
+    const uint8_t sentinel[CBD_ICCID_BYTES] = { 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a };
+    for (unsigned i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
+        memcpy(out, sentinel, sizeof(out));
+        CHECK(cbd_iccid_from_ef(bad_cases[i], CBD_ICCID_BYTES, out) == 0);
+        CHECK(memcmp(out, sentinel, sizeof(out)) == 0);
+    }
+    CHECK(cbd_iccid_from_ef(ef_cmcc, 9u, out) == 0);
+    CHECK(cbd_iccid_from_ef(ef_cmcc, 11u, out) == 0);
+    CHECK(cbd_iccid_from_ef(NULL, CBD_ICCID_BYTES, out) == 0);
+    CHECK(cbd_iccid_from_ef(ef_cmcc, CBD_ICCID_BYTES, NULL) == 0);
+    CHECK(cbd_iccid_valid(NULL) == 0);
+
+#ifdef __cplusplus
+    /* 2. End-to-end real MarbleCarrier.inc + MarbleNasBridge.inc cold-boot recovery */
+    {
+        using namespace carrier_nas_test_harness;
+        reset_env();
+
+        /* Register BSP activation client on QMUX1 */
+        const unsigned bsp_slot = alloc_host_client(0u, CBD_SVC_BSP, 1u);
+        CHECK(bsp_slot < CBQ_MAX_CLIENTS);
+        const cbq_result bsp_r = { CBQ_PRIVATE, 7u, 0u, 0u, CBQ_PORT_BASE + bsp_slot, 0u, CBD_SVC_BSP, 1u };
+        mcRegister(CBH_QMUX1, bsp_r);
+        CHECK(native_xigua_carrier[3] == 0u);
+
+        /* Allocate 3 CommCenter NAS clients BEFORE route/owner/carrier are ready:
+         * - nas_ev_slot  (cid 10): binds sub=0, registers all 5 NAS event TLVs
+         * - nas_qry_slot (cid 11): binds sub=0, query-only (NEVER sends kNasRegisterEvents)
+         * - nas_sub1_slot(cid 12): binds sub=1 (empty slot 2), query-only */
+        const unsigned nas_ev_slot = alloc_host_client(0u, kNasService, 10u);
+        const unsigned nas_qry_slot = alloc_host_client(0u, kNasService, 11u);
+        const unsigned nas_sub1_slot = alloc_host_client(0u, kNasService, 12u);
+        CHECK(nas_sub1_slot < CBQ_MAX_CLIENTS);
+
+        const uint8_t bind0_sdu[11] = { 0, 1, 0, QmNasBind, 0, 4, 0, 1, 1, 0, 0 };
+        const uint8_t bind1_sdu[11] = { 0, 1, 0, QmNasBind, 0, 4, 0, 1, 1, 0, 1 };
+        const cbq_result r_ev_bind = { CBQ_TO_MODEM, sizeof(bind0_sdu), 0u, 200u, CBQ_PORT_BASE + nas_ev_slot, 0u, kNasService, 10u };
+        const cbq_result r_qry_bind = { CBQ_TO_MODEM, sizeof(bind0_sdu), 0u, 200u, CBQ_PORT_BASE + nas_qry_slot, 0u, kNasService, 11u };
+        const cbq_result r_sub1_bind = { CBQ_TO_MODEM, sizeof(bind1_sdu), 0u, 200u, CBQ_PORT_BASE + nas_sub1_slot, 0u, kNasService, 12u };
+        CHECK(marbleNasHost(r_ev_bind, bind0_sdu) == true);
+        CHECK(marbleNasHost(r_qry_bind, bind0_sdu) == true);
+        CHECK(marbleNasHost(r_sub1_bind, bind1_sdu) == true);
+        CHECK(mnBindUnavailable[nas_ev_slot] == true);
+        CHECK(mnBindUnavailable[nas_qry_slot] == true);
+        CHECK(mnBindUnavailable[nas_sub1_slot] == true);
+        CHECK(mnInterest[nas_ev_slot].epoch == 1ull && mnInterest[nas_ev_slot].sub == 0u && mnInterest[nas_ev_slot].events == 0u);
+        CHECK(mnInterest[nas_qry_slot].epoch == 1ull && mnInterest[nas_qry_slot].sub == 0u && mnInterest[nas_qry_slot].events == 0u);
+        CHECK(mnInterest[nas_sub1_slot].epoch == 1ull && mnInterest[nas_sub1_slot].sub == 1u && mnInterest[nas_sub1_slot].events == 0u);
+
+        /* Event subscriber sends kNasRegisterEvents (0x03) while unavailable */
+        const uint8_t reg_sdu[27] = {
+            0, 2, 0, kNasRegisterEvents, 0, 20, 0,
+            kNasRegisterSignal, 1, 0, 1,
+            kNasRegisterSystem, 1, 0, 1,
+            kNasRegisterServing, 1, 0, 1,
+            kNasRegisterOperatorName, 1, 0, 1,
+            XIGUA_NAS_REG_IMS_PREF_TLV, 1, 0, 1
+        };
+        const cbq_result r_ev_reg = { CBQ_TO_MODEM, sizeof(reg_sdu), 0u, 200u, CBQ_PORT_BASE + nas_ev_slot, 0u, kNasService, 10u };
+        CHECK(marbleNasHost(r_ev_reg, reg_sdu) == true);
+        CHECK(mnInterest[nas_ev_slot].events == 0x1fu);
+
+        /* Query-only client attempts QmNasSystemInfo (0x4d) while unavailable -> gets err 0x4a */
+        const uint8_t sysinfo_req[7] = { 0, 3, 0, QmNasSystemInfo, 0, 0, 0 };
+        const cbq_result r_qry_sys = { CBQ_TO_MODEM, sizeof(sysinfo_req), 0u, 200u, CBQ_PORT_BASE + nas_qry_slot, 0u, kNasService, 11u };
+        gPushedCount = 0u;
+        CHECK(marbleNasHost(r_qry_sys, sysinfo_req) == true);
+        CHECK(gPushedCount == 1u && gPushed[0].data[5] == 11u &&
+              cbd_error(gPushed[0].data + CBQ_HDR, gPushed[0].len - CBQ_HDR) == kNasInformationUnavailable);
+        CHECK(mnInterest[nas_qry_slot].events == 0u);
+
+        /* Bring up NAS owner[0] (5G NR registered, fresh 0x4e + 0x40 cached, no 0x51 signal yet) */
+        const uint64_t cookie0 = (1ull << 32) | 0x101u;
+        setup_active_owner(0u, 0x101u, cookie0);
+        auto &o0 = bb_nas_state.owners[0];
+        const uint8_t nr_sys_ind[13] = { 4, 1, 0, kNasSystemIndication, 0, 6, 0, 0x4c, 3, 0, 2, 0, 0 };
+        memcpy(o0.system_indication, nr_sys_ind, sizeof(nr_sys_ind));
+        o0.system_size = sizeof(nr_sys_ind);
+        o0.system_time = gNowMs;
+        o0.system_sequence = 1u;
+        const uint8_t op_ind[15] = { 4, 1, 0, kNasOperatorNameIndication, 0, 8, 0, 0x12, 5, 0, 0, 0, 0, 'C', 'M' };
+        memcpy(o0.operator_name_indication, op_ind, sizeof(op_ind));
+        o0.operator_name_size = sizeof(op_ind);
+        o0.operator_name_time = gNowMs;
+        o0.operator_name_sequence = 1u;
+        o0.signal_size = 0u; /* missing signal triggers signal_due refresh on resume */
+
+        /* Before ICCID recovery (native_xigua_carrier[3] == 0), NAS clients remain gated */
+        gPushedCount = 0u;
+        marbleNasPoll();
+        CHECK(mnBindUnavailable[nas_ev_slot] == true);
+        CHECK(mnBindUnavailable[nas_qry_slot] == true);
+        CHECK(mnBindUnavailable[nas_sub1_slot] == true);
+        CHECK(gPushedCount == 0u);
+
+        /* Invalid/erased ICCIDs in mcRecoverSlot() MUST be rejected */
+        for (unsigned i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
+            mcRecoverSlot(1ull, 0u, 0x101u, cookie0, bad_cases[i], false);
+            CHECK(bb_iccid_known[0] == 0u && native_xigua_carrier[3] == 0u);
+        }
+
+        /* Real China Mobile hex ICCID unlocks bb_iccid_known[0], BSP 0xb00c, and native_xigua_carrier[3] */
+        gPushedCount = 0u;
+        mcRecoverSlot(1ull, 0u, 0x101u, cookie0, ef_cmcc, false);
+        CHECK(bb_iccid_known[0] == 1u);
+        CHECK(memcmp(bb_iccid[0], expect_cmcc, sizeof(expect_cmcc)) == 0);
+        CHECK(bb_slot_prov_ready[0] == 1u);
+        CHECK(native_xigua_carrier[3] == 1u);
+        CHECK(gPushedCount == 1u && gPushed[0].data[4] == CBD_SVC_BSP);
+        {
+            const uint8_t *bsp_sdu = gPushed[0].data + CBQ_HDR;
+            const uint32_t bsp_len = gPushed[0].len - CBQ_HDR;
+            uint32_t flen = 0u;
+            const uint8_t *t4f = cbd_find(bsp_sdu, bsp_len, 0x4fu, &flen);
+            const uint8_t *t50 = cbd_find(bsp_sdu, bsp_len, 0x50u, &flen);
+            const uint8_t *t42 = cbd_find(bsp_sdu, bsp_len, 0x42u, &flen);
+            CHECK(t4f && *t4f == CBD_PROVISIONED);
+            CHECK(t50 && *t50 == CBD_CARD_PROVISIONED);
+            CHECK(t42 && flen == CBD_ICCID_BYTES && memcmp(t42, expect_cmcc, CBD_ICCID_BYTES) == 0);
+        }
+
+        /* Now marbleNasPoll() -> mnResumeEvents() unblocks BOTH event & query-only sub=0 clients */
+        gPushedCount = 0u;
+        gTxCount = 0u;
+        marbleNasPoll();
+        CHECK(mnBindUnavailable[nas_ev_slot] == false);
+        CHECK(mnBindUnavailable[nas_qry_slot] == false);
+        CHECK(mnBindUnavailable[nas_sub1_slot] == true); /* slot 2 still empty: no cross-SIM leak */
+
+        /* Verify full host binding + event flags on event-subscribing client */
+        const auto &h_ev = bb_nas_state.hosts[nas_ev_slot];
+        CHECK(h_ev.sub == 0u && h_ev.explicit_bind == true &&
+              h_ev.requests_logical_primary == true && h_ev.bound_secondary == false &&
+              bb_nas_client_sub[nas_ev_slot] == 0u);
+        CHECK(h_ev.subscribed == true && h_ev.signal_client == true && h_ev.signal_proxied == true &&
+              h_ev.serving_subscribed == true && h_ev.operator_name_subscribed == true &&
+              h_ev.ims_pref_subscribed == true);
+        CHECK(o0.signal_due == true && o0.due == gNowMs);
+
+        /* Verify immediate 0x4e + 0x40 delivery ONLY to event subscriber (cid 10), NOT cid 11 */
+        bool saw_4e = false, saw_40 = false, saw_qry_unsolicited = false;
+        for (unsigned i = 0; i < gPushedCount; ++i) {
+            const uint8_t cid = gPushed[i].data[5];
+            const uint16_t msg = cbd_rd16(gPushed[i].data + CBQ_HDR + 3u);
+            if (cid == 10u && msg == kNasSystemIndication) saw_4e = true;
+            if (cid == 10u && msg == kNasOperatorNameIndication) saw_40 = true;
+            if (cid == 11u) saw_qry_unsolicited = true;
+        }
+        CHECK(saw_4e && saw_40 && !saw_qry_unsolicited);
+
+        /* Verify query-only client (q.events == 0) has full binding restored and relays queries + 0x00a1 */
+        const auto &h_qry = bb_nas_state.hosts[nas_qry_slot];
+        CHECK(h_qry.sub == 0u && h_qry.explicit_bind == true &&
+              h_qry.requests_logical_primary == true && h_qry.bound_secondary == false &&
+              bb_nas_client_sub[nas_qry_slot] == 0u);
+        CHECK(!h_qry.subscribed && !h_qry.signal_client && !h_qry.signal_proxied);
+        gPushedCount = 0u;
+        gTxCount = 0u;
+        CHECK(marbleNasHost(r_qry_sys, sysinfo_req) == true);
+        CHECK(gTxCount == 1u && cbd_rd16(gTx[0].data + 3u) == QmNasSystemInfo && gPushedCount == 0u);
+
+        /* XIGUA_NAS_IMS_CALL_STATE (0x00a1) requires host.explicit_bind == true */
+        const uint8_t call_state_req[25] = {
+            0, 4, 0, (uint8_t)XIGUA_NAS_IMS_CALL_STATE, (uint8_t)(XIGUA_NAS_IMS_CALL_STATE >> 8), 18, 0,
+            0x01, 4, 0, 1, 0, 0, 0,                   /* status=1 (start) */
+            0x10, 8, 0, 1, 0, 0, 0, 0, 0, 0, 0        /* call_type=1 (voice) */
+        };
+        const cbq_result r_qry_call = { CBQ_TO_MODEM, sizeof(call_state_req), 0u, 200u, CBQ_PORT_BASE + nas_qry_slot, 0u, kNasService, 11u };
+        gTxCount = 0u;
+        gPushedCount = 0u;
+        CHECK(marbleNasHost(r_qry_call, call_state_req) == true);
+        CHECK(gTxCount == 1u && cbd_rd16(gTx[0].data + 3u) == XIGUA_NAS_IMS_CALL_STATE && gPushedCount == 0u);
+
+        /* Dual-SIM secondary (sub=1): verify query-only + system-subscriber resume & stale 0x4e refresh */
+        const unsigned nas_sub1_ev_slot = alloc_host_client(0u, kNasService, 13u);
+        CHECK(nas_sub1_ev_slot < CBQ_MAX_CLIENTS);
+        const cbq_result r_sub1_ev_bind = { CBQ_TO_MODEM, sizeof(bind1_sdu), 0u, 200u, CBQ_PORT_BASE + nas_sub1_ev_slot, 0u, kNasService, 13u };
+        const uint8_t reg_sys_only[11] = { 0, 2, 0, kNasRegisterEvents, 0, 4, 0, kNasRegisterSystem, 1, 0, 1 };
+        const cbq_result r_sub1_ev_reg = { CBQ_TO_MODEM, sizeof(reg_sys_only), 0u, 200u, CBQ_PORT_BASE + nas_sub1_ev_slot, 0u, kNasService, 13u };
+        CHECK(marbleNasHost(r_sub1_ev_bind, bind1_sdu) == true);
+        CHECK(marbleNasHost(r_sub1_ev_reg, reg_sys_only) == true);
+        CHECK(mnBindUnavailable[nas_sub1_ev_slot] == true && mnInterest[nas_sub1_ev_slot].events == 2u);
+
+        const uint64_t cookie1 = (1ull << 32) | 0x202u;
+        setup_active_owner(1u, 0x202u, cookie1);
+        bb_nas_state.owners[1].system_size = 0u; /* absent cached 0x4e -> must schedule immediate 0x4d */
+        mcRecoverSlot(1ull, 1u, 0x202u, cookie1, ef_dec19, false);
+        CHECK((native_xigua_carrier[3] & 2u) != 0u);
+        marbleNasPoll();
+        CHECK(mnBindUnavailable[nas_sub1_slot] == false);
+        CHECK(mnBindUnavailable[nas_sub1_ev_slot] == false);
+        const auto &h_s1 = bb_nas_state.hosts[nas_sub1_slot];
+        CHECK(h_s1.sub == 1u && h_s1.explicit_bind == true &&
+              h_s1.requests_logical_primary == false && h_s1.bound_secondary == true &&
+              bb_nas_client_sub[nas_sub1_slot] == 1u);
+        CHECK(bb_nas_state.hosts[nas_sub1_ev_slot].subscribed == true);
+        CHECK(bb_nas_state.owners[1].due == gNowMs);
+
+        /* Verify bb_sim_request()/bb_sim_answer() path accepts hex EF_ICCID + EF_IMSI & rejects blank */
+        const unsigned uim_slot = alloc_host_client(0u, CBD_SVC_UIM, 20u);
+        CHECK(uim_slot < CBQ_MAX_CLIENTS);
+        const uint8_t uim_iccid_req[18] = {
+            0, 7, 0, CBD_UIM_READ_TRANSPARENT, 0, 11, 0,
+            0x01, 2, 0, 0, 0,                 /* Primary GW session */
+            0x02, 3, 0, 0xe2, 0x2f, 0         /* EF_ICCID 0x2fe2 */
+        };
+        const uint8_t uim_imsi_req[18] = {
+            0, 8, 0, CBD_UIM_READ_TRANSPARENT, 0, 11, 0,
+            0x01, 2, 0, 0, 0,                 /* Primary GW session */
+            0x02, 3, 0, 0x07, 0x6f, 0         /* EF_IMSI 0x6f07 */
+        };
+        const cbq_result r_uim_iccid = { CBQ_TO_MODEM, sizeof(uim_iccid_req), 0u, 201u, CBQ_PORT_BASE + uim_slot, 0u, CBD_SVC_UIM, 20u };
+        const cbq_result r_uim_imsi = { CBQ_TO_MODEM, sizeof(uim_imsi_req), 0u, 201u, CBQ_PORT_BASE + uim_slot, 0u, CBD_SVC_UIM, 20u };
+        mcForget(0u);
+        bb_sim_request(r_uim_iccid, uim_iccid_req);
+        uint8_t uim_iccid_rsp[29] = { 2, 7, 0, CBD_UIM_READ_TRANSPARENT, 0, 22, 0, 2, 4, 0, 0, 0, 0, 0, 0x11, 12, 0, 10, 0 };
+        /* First feed blank/all-0xff tail -> must be rejected */
+        memcpy(uim_iccid_rsp + 19, bad_cases[7], CBD_ICCID_BYTES);
+        bb_sim_answer(r_uim_iccid, uim_iccid_rsp, sizeof(uim_iccid_rsp));
+        CHECK(bb_iccid_known[0] == 0u);
+        /* Next feed real China Mobile hex EF_ICCID + EF_IMSI -> emits 0xb00c with 0x42 + 0x43 */
+        bb_sim_request(r_uim_iccid, uim_iccid_req);
+        memcpy(uim_iccid_rsp + 19, ef_cmcc, CBD_ICCID_BYTES);
+        bb_sim_answer(r_uim_iccid, uim_iccid_rsp, sizeof(uim_iccid_rsp));
+        CHECK(bb_iccid_known[0] == 1u && bb_slot_prov_ready[0] == 1u &&
+              memcmp(bb_iccid[0], expect_cmcc, CBD_ICCID_BYTES) == 0);
+        const uint8_t ef_imsi[9] = { 8, 0x49, 0x06, 0x00, 0x21, 0x43, 0x65, 0x87, 0x99 };
+        uint8_t uim_imsi_rsp[28] = { 2, 8, 0, CBD_UIM_READ_TRANSPARENT, 0, 21, 0, 2, 4, 0, 0, 0, 0, 0, 0x11, 11, 0, 9, 0 };
+        memcpy(uim_imsi_rsp + 19, ef_imsi, sizeof(ef_imsi));
+        gPushedCount = 0u;
+        bb_sim_request(r_uim_imsi, uim_imsi_req);
+        bb_sim_answer(r_uim_imsi, uim_imsi_rsp, sizeof(uim_imsi_rsp));
+        CHECK(bb_imsi_known[0] == 1u && gPushedCount == 1u && gPushed[0].data[4] == CBD_SVC_BSP);
+        {
+            const uint8_t *bsp_sdu = gPushed[0].data + CBQ_HDR;
+            const uint32_t bsp_len = gPushed[0].len - CBQ_HDR;
+            uint32_t flen = 0u;
+            const uint8_t *t42 = cbd_find(bsp_sdu, bsp_len, 0x42u, &flen);
+            CHECK(t42 && flen == CBD_ICCID_BYTES && memcmp(t42, expect_cmcc, CBD_ICCID_BYTES) == 0);
+            const uint8_t *t43 = cbd_find(bsp_sdu, bsp_len, 0x43u, &flen);
+            CHECK(t43 && flen == CBD_IMSI_BYTES && t43[0] == 0x46u && t43[1] == 0x00u && t43[2] == 0x01u);
+        }
+
+        release_env();
+    }
+#endif
+
+    if (!failures) printf("PASS Hex ICCID Validation (ITU-T E.118 + CMCC), mcRecoverSlot & mnResumeEvents (Events + Query-Only + 0x00a1 + Dual-SIM)\n");
+}
+
 int main(void)
 {
     test_control_context_64bit();
@@ -3129,6 +3577,7 @@ int main(void)
     test_sdx70_diag_snapshot();
     test_tftp_rfs_protocol_compliance();
     test_uim_coldboot_provisioning_and_recovery();
+    test_iccid_validation_and_carrier_nas_resume();
 #ifdef __cplusplus
     test_wan_open_and_second_filter_rule();
     test_ims_verify_stop_and_dsds_and_voice();
