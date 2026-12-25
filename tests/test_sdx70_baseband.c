@@ -255,6 +255,33 @@ static void test_ipa_v55(void)
         CHECK(found_rsrc == 1u);
         CHECK(found_prod_cfg == 1u);
     }
+    /* PR #20 regression: compile-time WAN register counts & transport gate (timers=1 -> 23, timers=0 -> 19)
+     * plus SM8550 IPA v5.5 HWIO RMSK proof for strict mwProgram() readback (+0x40 RMSK 0x3ff, +0x6c RMSK 0xfffffff7). */
+    CHECK(QCOM_IPA_WAN_BASE_REG_COUNT == 19u);
+    CHECK(QCOM_IPA_WAN_TIMERS_REG_COUNT == 23u);
+    CHECK(mwExpectedRegCount(0) == 19u);
+    CHECK(mwExpectedRegCount(1) == 23u);
+    CHECK((QCOM_IPA_V55_WAN_TX_STATUS & 0x3ffu) == QCOM_IPA_V55_WAN_TX_STATUS);
+    CHECK((QCOM_IPA_V55_TX_INSTANCE_DL & 0xfffffff7u) == QCOM_IPA_V55_TX_INSTANCE_DL);
+    {
+        volatile uint32_t wan[32];
+        volatile uint32_t timers[12];
+        memset((void *)wan, 0, sizeof(wan));
+        memset((void *)timers, 0, sizeof(timers));
+        wan[1] = 5u; wan[2] = 0u; wan[7] = 2u; wan[8] = 2u;
+        timers[0] = 1u; timers[7] = 1u; timers[11] = 1u;
+        /* Old hardcoded 22u must fail; actual 23u must pass when sdx70-timers=1. */
+        wan[3] = 22u;
+        CHECK(mwTransportReady(wan, timers) == 0);
+        wan[3] = 23u;
+        CHECK(mwTransportReady(wan, timers) == 1);
+        /* Old hardcoded 18u must fail; actual 19u must pass when sdx70-timers=0. */
+        timers[0] = 0u; timers[7] = 0u; timers[11] = 0u;
+        wan[3] = 18u;
+        CHECK(mwTransportReady(wan, timers) == 0);
+        wan[3] = 19u;
+        CHECK(mwTransportReady(wan, timers) == 1);
+    }
 
     /* IPA v5.5 INIT_DRIVER QMI message TLVs (cold boot omits TLV 0x18 is_ssr_bootup) */
     uint8_t qmi[256];
@@ -378,6 +405,108 @@ static void test_ipa_tables_wan_and_handshake(void)
     uint8_t notif_rsp[32];
     const size_t nrsp_len = ci_success_rsp(notif_rsp, sizeof(notif_rsp), 2u, 0x24u);
     CHECK(marble_ipa_notify_reply(notif_rsp, nrsp_len) == 0);
+
+    /* 2b. Subsequent (2nd) QMI 0x23 INSTALL_FILTER_RULE_REQ with optional 0x11..0x13 scalar TLVs,
+     * double-buffered Bank 1 (0x14000) staging, live 6-cmd CMD_TX slots 13..18 + ring wrap (ord 256),
+     * and gen=2 / txn=3 0x24 FILTER_INSTALLED_NOTIF_REQ + 0-rule clear (count=0). */
+    {
+        uint8_t req23_2[512];
+        memset(req23_2, 0, sizeof(req23_2));
+        struct ci_buf b2 = { req23_2, sizeof(req23_2), 0, 0 };
+        ci_header(&b2, CI_QMI_REQUEST, 8u, 0x23u);
+        ci_tlv_u32(&b2, 0x11u, QCOM_IPA_V55_EP_WAN_TX); /* source_pipe_index = 2 */
+        ci_tlv_u32(&b2, 0x12u, 1u);                     /* num_ipv4_filters = 1 */
+        ci_tlv_u32(&b2, 0x13u, 1u);                     /* num_ipv6_filters = 1 */
+        uint8_t rules2[1 + 2 * MarbleRuleSize];
+        memset(rules2, 0, sizeof(rules2));
+        rules2[0] = 2u;
+        /* Rule 0: IPv4 UDP (protocol 17), route=2, rule_id=0x51, linear */
+        rules2[1 + 0] = 0u;
+        rules2[1 + 4] = 0x02u;
+        rules2[1 + 8] = 1u;
+        rules2[1 + 9] = 17u;
+        rules2[1 + 158] = 1u;
+        rules2[1 + 159] = 2u;
+        rules2[1 + 168] = 0x51u;
+        /* Rule 1: IPv6 TCP (protocol 6), route=3, rule_id=0x52, hashable (used[3]) */
+        uint8_t *r1 = rules2 + 1u + MarbleRuleSize;
+        r1[0] = 1u; /* IPv6 */
+        r1[4] = 0x02u;
+        r1[8] = 1u;
+        r1[9] = 6u;
+        r1[158] = 1u;
+        r1[159] = 3u;
+        r1[168] = 0x52u;
+        r1[172] = 1u; /* hashable -> v6 hash table */
+        ci_u8(&b2, 0x15u); ci_u16(&b2, (uint16_t)sizeof(rules2)); ci_put(&b2, rules2, sizeof(rules2));
+        const size_t req23_2_len = ci_finish(&b2);
+        CHECK(req23_2_len > CI_QMI_HDR + sizeof(rules2));
+
+        struct ci_msg m23_2;
+        CHECK(ci_parse(req23_2, req23_2_len, &m23_2));
+        CHECK(marble_stage_filters(&cache, &m23_2) == 0);
+        CHECK(cache.count == 2u && cache.generation == 2u);
+
+        uint8_t rsp23_2[64];
+        const size_t rsp2_len = marble_filter_reply(&cache, 8u, rsp23_2, sizeof(rsp23_2));
+        struct ci_msg mr2;
+        uint16_t rlen = 0;
+        uint16_t qerr = 0xffffu;
+        CHECK(rsp2_len > 14u && ci_parse(rsp23_2, rsp2_len, &mr2) &&
+              mr2.type == CI_QMI_RESPONSE && mr2.txn == 8u && mr2.id == 0x23u &&
+              ci_result(&mr2, &qerr) == 0 && qerr == 0u);
+        const uint8_t *ids = ci_find(&mr2, 0x11u, &rlen);
+        CHECK(ids && rlen == 9u && ids[0] == 2u &&
+              ci_le32(ids + 1u) == 0x51u && ci_le32(ids + 5u) == 0x52u);
+
+        unsigned used2[4] = { 0, 0, 0, 0 };
+        CHECK(marble_ipa_rule_tables(&cache, ((uint8_t *)arena) + marble_wan_bank_offset(1u),
+                                     MarbleWanBankBytes, used2) == 0);
+        CHECK(used2[0] > 0u && used2[1] == 0u && used2[2] == 0u && used2[3] > 0u);
+
+        struct MarbleIpaImmediate wan_cmd2[6];
+        memset(wan_cmd2, 0, sizeof(wan_cmd2));
+        CHECK(marble_wan_commands_bank(arena, MwArena, 1u, used2, wan_cmd2) == 0);
+        wan_cmd2[5] = wan_cmd2[0]; /* Trailing live filter cache flush */
+        CHECK(arena[0xb000 / 8u + 0u] == 0x20014000ull);
+        CHECK(arena[0xb000 / 8u + 1u] == 0x10001ull);
+        CHECK(arena[0xb000 / 8u + 2u] == 0x10001ull);
+        CHECK(arena[0xb000 / 8u + 3u] == 0x20017000ull);
+        for (unsigned i = 0; i < 6u; ++i)
+            CHECK(marble_ipa_table_tre((uint32_t *)arena, MwArena, 13u + i, &wan_cmd2[i]) == 0);
+        /* Verify ring wraparound at ordinal 256 maps to ring index 0 and payload 0x8000 */
+        CHECK(marble_ipa_table_tre((uint32_t *)arena, MwArena, 256u, &wan_cmd2[0]) == 0);
+        CHECK(((const uint32_t *)arena)[0] == 0x20008000u && ((const uint32_t *)arena)[2] == 12u);
+
+        volatile int32_t pub2[12] = { 1, 2, 0, 0, 0, 0, 18, 0, 6, 4, 2, 0 };
+        uint8_t notif2[128];
+        const size_t notif2_len = marble_ipa_notify_txn(&cache, pub2, 3u, notif2, sizeof(notif2));
+        struct ci_msg mn2;
+        CHECK(notif2_len > 20u && ci_parse(notif2, notif2_len, &mn2) &&
+              mn2.id == 0x24u && mn2.txn == 3u);
+        uint8_t notif2_rsp[32];
+        const size_t nrsp2_len = ci_success_rsp(notif2_rsp, sizeof(notif2_rsp), 3u, 0x24u);
+        CHECK(marble_ipa_notify_reply_txn(notif2_rsp, nrsp2_len, 3u) == 0);
+        CHECK(marble_ipa_notify_reply_txn(notif2_rsp, nrsp2_len, 2u) == -2);
+
+        /* 0-rule clear (count=0): resets all 4 headers to 0x10001 and emits valid 0x24 (rule_id_len=0) */
+        uint8_t req23_clear[32];
+        struct ci_buf bc = { req23_clear, sizeof(req23_clear), 0, 0 };
+        ci_header(&bc, CI_QMI_REQUEST, 9u, 0x23u);
+        ci_u8(&bc, 0x15u); ci_u16(&bc, 1u); ci_u8(&bc, 0u);
+        const size_t clear_len = ci_finish(&bc);
+        struct ci_msg mc;
+        CHECK(ci_parse(req23_clear, clear_len, &mc) && marble_stage_filters(&cache, &mc) == 0);
+        CHECK(cache.count == 0u && cache.generation == 3u);
+        unsigned used3[4] = { 99, 99, 99, 99 };
+        CHECK(marble_ipa_rule_tables(&cache, ((uint8_t *)arena) + marble_wan_bank_offset(0u),
+                                     MarbleWanBankBytes, used3) == 0);
+        CHECK(!used3[0] && !used3[1] && !used3[2] && !used3[3]);
+        CHECK(marble_wan_commands_bank(arena, MwArena, 0u, used3, wan_cmd2) == 0);
+        for (unsigned i = 0; i < 4u; ++i) CHECK(arena[0xb000 / 8u + i] == 0x10001ull);
+        volatile int32_t pub3[12] = { 1, 3, 0, 0, 0, 0, 24, 0, 6, 4, 3, 0 };
+        CHECK(marble_ipa_notify_txn(&cache, pub3, 4u, notif2, sizeof(notif2)) > 16u);
+    }
     free(arena);
 
     /* 3. Handshake deadlock regression: modem sends 0x20 + 0x35 BEFORE 0x21 reply */
@@ -2273,6 +2402,268 @@ static void test_uim_coldboot_provisioning_and_recovery(void)
     if (!failures) printf("PASS UIM Cold-Boot 0x38 Provisioning, Policy Refusals & CommCenterUimRecovery\n");
 }
 
+#ifdef __cplusplus
+/* Minimal isolated harness exercising the real ipa/QcomIpaWan.inc (mwOpen, mwProgram,
+ * mwControl, mwPoll) with SM8550 IPA v5.5 HWIO readback masks and repeated 0x23 updates. */
+namespace wan_test_harness {
+#include "../commcenter/XiguaBasebandTx.h"
+static constexpr uint32_t kFatal = 1u << 31;
+static constexpr uint32_t kEvSend = 1u;
+
+struct FakeMmio {
+    uint32_t words[0x26000 / 4u];
+    bool is_gsi;
+};
+struct FakeDmaOwner {
+    uint8_t *buf;
+    void *getBytesNoCopy() const { return buf; }
+};
+struct { FakeDmaOwner *owner; } ipaDma = {};
+
+static FakeMmio ipaConfig = {}, ipaGsi = {};
+static uint32_t gNowMs = 1000u;
+static bool xiguaAdmitted = true, xiguaOwner = true, gBasebandConfigured = true;
+static uint64_t xiguaEpoch = 1ull;
+static uint32_t gSlave = 0u, gTxCount = 0u;
+static volatile uint32_t native_xigua_wan[32] = {};
+static volatile uint32_t native_xigua_timers[16] = {};
+static volatile uint32_t native_xigua_data[24] = {};
+static volatile int32_t native_xigua_uim[12] = {};
+static volatile int32_t native_xigua_nas2[4] = {};
+static volatile int32_t native_xigua_ingress[12] = {};
+static volatile int32_t native_xigua_ims_excluded = 0;
+static volatile int32_t native_ipa_dma[12] = {};
+static volatile int32_t native_ipa_gsi[16] = {};
+static volatile int32_t native_ipa_ap[16] = {};
+static volatile int32_t native_ipa_publish[12] = {};
+static volatile int32_t native_ipa_notify[12] = {};
+static struct MarbleFilterCache ipaFilters = {};
+static struct QcomGsiRing ipaRings[4] = {};
+static struct { uint32_t node, port; } radioPeers[4] = {};
+static struct { int sockets, cards; } ms = {};
+static void (*gDataReceiver)(uint32_t, const uint8_t *, uint32_t, uint32_t) = nullptr;
+
+namespace qcomIms {
+struct Dispatch { explicit Dispatch(unsigned) {} };
+struct FakeClient { unsigned current; };
+struct FakePdp {
+    unsigned slot_index, ip_family;
+    bool accepted, indicated, failure, closing, completed;
+    uint32_t requester_node;
+    QmWdsSession wds;
+};
+static FakePdp imsdcm_pdp[2] = {};
+static FakeClient client(unsigned) { return { 0u }; }
+static uint64_t imsdcm_packet_epoch() { return 0ull; }
+}
+
+static inline bool msSecondaryOnly(int, int, const volatile int32_t *, int32_t) { return false; }
+static inline uint32_t mft_ms() { return gNowMs; }
+static inline void IOSleep(unsigned) {}
+static inline void wake(uint32_t) {}
+static inline void cleanToPoc(const void *, size_t) {}
+static inline int observeIpaAp() { return native_ipa_ap[11] ? -EIO : 0; }
+
+static inline uint32_t rd(const FakeMmio &m, uint32_t off)
+{
+    return (off < sizeof(m.words)) ? m.words[off / 4u] : 0u;
+}
+static inline void wr(FakeMmio &m, uint32_t off, uint32_t val)
+{
+    if (off >= sizeof(m.words)) return;
+    if (!m.is_gsi && off >= QCOM_IPA_REG_ENDP_BASE) {
+        const uint32_t sub = (off - QCOM_IPA_REG_ENDP_BASE) % QCOM_IPA_REG_ENDP_STRIDE;
+        /* Emulate exact SM8550 IPA v5.5 HWIO writable masks (dump/ipa5.5/ipa_hwio.h):
+         *   IPA_ENDP_STATUS_n (+0x40):        RMSK = 0x3ff
+         *   IPA_ENDP_INIT_PROD_CFG_n (+0x6c): RMSK = 0xfffffff7 */
+        if (sub == 0x40u) val &= 0x3ffu;
+        else if (sub == QCOM_IPA_ENDP_INIT_PROD_CFG) val &= 0xfffffff7u;
+    }
+    m.words[off / 4u] = val;
+    if (m.is_gsi) {
+        if (off == QcomGsiChClear) {
+            m.words[QcomGsiChIrq / 4u] &= ~val;
+        } else if (off == QcomGsiChCmd && (val >> 24) == 1u) {
+            const uint32_t ch = val & 0xffu;
+            const uint32_t ctx = 0x14000u + ch * 128u;
+            m.words[ctx / 4u] = (m.words[ctx / 4u] & ~(0xfu << 20)) | (2u << 20); /* STARTED */
+            m.words[QcomGsiChIrq / 4u] |= (1u << ch);
+        }
+    }
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#include "../ipa/QcomIpaWan.inc"
+#pragma clang diagnostic pop
+
+static void init_env(uint8_t *arena_buf, FakeDmaOwner &dma_owner, bool timers_enabled)
+{
+    memset(&ipaConfig, 0, sizeof(ipaConfig));
+    memset(&ipaGsi, 0, sizeof(ipaGsi));
+    ipaGsi.is_gsi = true;
+    memset(arena_buf, 0, MwArena);
+    dma_owner.buf = arena_buf;
+    ipaDma.owner = &dma_owner;
+    baseband = {};
+    xiguaAdmitted = true; xiguaOwner = true; gBasebandConfigured = true;
+    xiguaEpoch = 1ull; gSlave = 0u; gTxCount = 0u; gNowMs = 1000u;
+    memset((void *)native_xigua_wan, 0, sizeof(native_xigua_wan));
+    memset((void *)native_xigua_timers, 0, sizeof(native_xigua_timers));
+    memset((void *)native_xigua_data, 0, sizeof(native_xigua_data));
+    memset((void *)native_xigua_uim, 0, sizeof(native_xigua_uim));
+    memset((void *)native_ipa_dma, 0, sizeof(native_ipa_dma));
+    memset((void *)native_ipa_gsi, 0, sizeof(native_ipa_gsi));
+    memset((void *)native_ipa_ap, 0, sizeof(native_ipa_ap));
+    memset((void *)native_ipa_publish, 0, sizeof(native_ipa_publish));
+    memset((void *)native_ipa_notify, 0, sizeof(native_ipa_notify));
+    memset(&ipaFilters, 0, sizeof(ipaFilters));
+
+    native_xigua_wan[0] = 1u;
+    native_xigua_timers[0] = timers_enabled ? 1u : 0u;
+    native_xigua_timers[7] = timers_enabled ? 1u : 0u;
+    native_xigua_uim[3] = 1;
+    native_ipa_dma[6] = MwArena;
+    native_ipa_gsi[0] = 3;
+    native_ipa_ap[0] = 6;
+
+    /* Valid WDA data format matching mwReady() */
+    native_xigua_data[10] = 1u;
+    native_xigua_data[12] = 0x1efu;
+    native_xigua_data[4] = 2u; native_xigua_data[5] = 5u; native_xigua_data[6] = 5u;
+    native_xigua_data[7] = 1u; native_xigua_data[8] = 2048u;
+    native_xigua_data[13] = 2u; native_xigua_data[14] = 5u; native_xigua_data[15] = 5u;
+    native_xigua_data[16] = 1u; native_xigua_data[17] = 2048u;
+    native_xigua_data[18] = 1u; native_xigua_data[19] = 2048u;
+
+    /* Gen 1 rules published and 0x24 acknowledged */
+    ipaFilters.count = 1u;
+    ipaFilters.generation = 1u;
+    native_ipa_publish[0] = 1; native_ipa_publish[1] = 1; native_ipa_publish[2] = 0;
+    native_ipa_publish[8] = 5; native_ipa_publish[9] = 4; native_ipa_publish[10] = 1;
+    native_ipa_publish[11] = 0;
+    native_ipa_notify[0] = 1; native_ipa_notify[1] = 1; native_ipa_notify[4] = 1;
+    native_ipa_notify[6] = 0; native_ipa_notify[7] = 1;
+
+    for (unsigned i = 0; i < 4u; ++i) {
+        qcom_gsi_ring(&ipaRings[i], i, 32u, 32u, MwArena);
+        const auto &r = ipaRings[i];
+        ipaGsi.words[r.ch_context / 4u] = (1u << 20); /* ALLOCATED */
+        ipaGsi.words[r.ev_context / 4u] = (1u << 20);
+        ipaGsi.words[(r.ch_context + 8u) / 4u] = r.transfer[2];
+        ipaGsi.words[(r.ev_context + 8u) / 4u] = r.completion[2];
+        ipaGsi.words[(r.ev_context + 0x10u) / 4u] = r.completion[2];
+        ipaGsi.words[(r.ch_context + 0x48u) / 4u] = qcom_gsi_qos(&r);
+    }
+    gDataReceiver = [](uint32_t, const uint8_t *, uint32_t, uint32_t) {};
+}
+} /* namespace wan_test_harness */
+
+static void test_wan_open_and_second_filter_rule(void)
+{
+    uint8_t *arena_buf = (uint8_t *)calloc(1u, MwArena);
+    CHECK(arena_buf != NULL);
+    if (!arena_buf) return;
+    wan_test_harness::FakeDmaOwner dma_owner = { arena_buf };
+
+    /* 1. mwOpen() with sdx70-timers=1 writes 23 registers and satisfies marbleTransport() */
+    {
+        using namespace wan_test_harness;
+        init_env(arena_buf, dma_owner, true);
+        CHECK(mwControl() == true);
+        mwPoll();
+        CHECK(baseband.error == 0 && native_xigua_wan[1] == 5u && native_xigua_wan[2] == 0u);
+        CHECK(native_xigua_wan[3] == 23u && native_xigua_wan[3] == mwExpectedRegCount(1));
+        CHECK(native_xigua_timers[11] == 1u && native_xigua_wan[7] == 2u && native_xigua_wan[8] == 2u);
+        CHECK(mwTransportReady(native_xigua_wan, native_xigua_timers) == 1);
+        /* Verify SM8550 IPA v5.5 ep 2 ENDP_STATUS (+0x40) = 0x22d and ep 24 PROD_CFG (+0x6c) = 1 */
+        const unsigned ep2 = QCOM_IPA_REG_ENDP_BASE + QCOM_IPA_REG_ENDP_STRIDE * QCOM_IPA_V55_EP_WAN_TX;
+        const unsigned ep24 = QCOM_IPA_REG_ENDP_BASE + QCOM_IPA_REG_ENDP_STRIDE * QCOM_IPA_V55_EP_WAN_RX;
+        CHECK(rd(ipaConfig, ep2 + 0x40u) == 0x22du);
+        CHECK(rd(ipaConfig, ep24 + QCOM_IPA_ENDP_INIT_PROD_CFG) == QCOM_IPA_V55_TX_INSTANCE_DL);
+        qcom_sdx70_wan_publication(1u);
+        CHECK(baseband.published == true);
+
+        /* 2. Simulate 2nd INSTALL_FILTER_RULE_REQ (0x23) from MPSS while WAN is active:
+         *    (a) staged (gen=2, pub still gen=1, notify still gen=1)
+         *    (b) published to Bank 1 (gen=2, pub=2, pub[8]=6, 0x24 txn=3 in flight)
+         *    (c) 0x24 txn=3 acknowledged (notify[4]=2, notify[6]=0, notify[7]=1)
+         *    mwControl() and mwPoll() MUST stay healthy across ALL three phases! */
+        uint8_t req23[256];
+        memset(req23, 0, sizeof(req23));
+        struct ci_buf b = { req23, sizeof(req23), 0, 0 };
+        ci_header(&b, CI_QMI_REQUEST, 12u, 0x23u);
+        uint8_t rule_tlv[1 + MarbleRuleSize];
+        memset(rule_tlv, 0, sizeof(rule_tlv));
+        rule_tlv[0] = 1u;
+        rule_tlv[1 + 0] = 1u; /* IPv6 */
+        rule_tlv[1 + 4] = 0x02u;
+        rule_tlv[1 + 8] = 1u;
+        rule_tlv[1 + 9] = 17u; /* UDP */
+        rule_tlv[1 + 158] = 1u;
+        rule_tlv[1 + 159] = 4u;
+        rule_tlv[1 + 168] = 0x77u;
+        ci_u8(&b, 0x15u); ci_u16(&b, (uint16_t)sizeof(rule_tlv)); ci_put(&b, rule_tlv, sizeof(rule_tlv));
+        const size_t req_len = ci_finish(&b);
+        struct ci_msg m23;
+        CHECK(ci_parse(req23, req_len, &m23) && marble_stage_filters(&ipaFilters, &m23) == 0);
+        CHECK(ipaFilters.generation == 2u && native_ipa_publish[11] == 0);
+
+        uint8_t rsp23[64];
+        struct ci_msg mr;
+        uint16_t qerr = 0xffffu;
+        const size_t rsp_len = marble_filter_reply(&ipaFilters, m23.txn, rsp23, sizeof(rsp23));
+        CHECK(rsp_len > 14u && ci_parse(rsp23, rsp_len, &mr) && ci_result(&mr, &qerr) == 0 && qerr == 0u);
+
+        /* Phase (a): staged gen=2 before publish */
+        gNowMs += 100u;
+        CHECK(mwControl() == true);
+        mwPoll();
+        CHECK(baseband.error == 0 && native_xigua_wan[2] == 0u && baseband.published == true);
+
+        /* Phase (b): published gen=2 (Bank 1, 6 cmds), 0x24 txn=3 sent and awaiting reply */
+        native_ipa_publish[1] = 2; native_ipa_publish[8] = 6; native_ipa_publish[10] = 2;
+        native_ipa_notify[1] = 2; native_ipa_notify[4] = 2; native_ipa_notify[6] = -3;
+        gNowMs += 100u;
+        CHECK(mwControl() == true);
+        mwPoll();
+        CHECK(baseband.error == 0 && native_xigua_wan[2] == 0u && baseband.published == true);
+
+        /* Phase (c): 0x24 txn=3 acknowledged */
+        uint8_t nrsp[32];
+        const size_t nrsp_len = ci_success_rsp(nrsp, sizeof(nrsp), 3u, 0x24u);
+        CHECK(marble_ipa_notify_reply_txn(nrsp, nrsp_len, 3u) == 0);
+        native_ipa_notify[6] = 0; native_ipa_notify[7] = 1;
+        gNowMs += 100u;
+        CHECK(mwControl() == true);
+        mwPoll();
+        CHECK(baseband.error == 0 && native_xigua_wan[2] == 0u &&
+              native_ipa_publish[11] == 0 && baseband.published == true);
+
+        /* Negative check: real HW publish fault (native_ipa_publish[2] != 0) fails closed */
+        native_ipa_publish[2] = -EIO;
+        CHECK(mwControl() == false);
+        mwPoll();
+        CHECK(baseband.error == ENETDOWN && native_xigua_wan[2] == ENETDOWN && !baseband.published);
+    }
+
+    /* 3. mwOpen() with sdx70-timers=0 writes 19 registers and satisfies marbleTransport() */
+    {
+        using namespace wan_test_harness;
+        init_env(arena_buf, dma_owner, false);
+        CHECK(mwControl() == true);
+        mwPoll();
+        CHECK(baseband.error == 0 && native_xigua_wan[1] == 5u && native_xigua_wan[2] == 0u);
+        CHECK(native_xigua_wan[3] == 19u && native_xigua_wan[3] == mwExpectedRegCount(0));
+        CHECK(native_xigua_wan[7] == 2u && native_xigua_wan[8] == 2u);
+        CHECK(mwTransportReady(native_xigua_wan, native_xigua_timers) == 1);
+    }
+
+    free(arena_buf);
+    if (!failures) printf("PASS QcomIpaWan.inc mwOpen (timers=1->23, timers=0->19) & 2nd 0x23 Live Update\n");
+}
+#endif
+
 /* ------------------------------------------------------------------ 11. TFTP RFC 2347/7440 + RFS compliance */
 struct FakeTftpCtx {
     uint8_t file_data[128];
@@ -2557,6 +2948,7 @@ int main(void)
     test_tftp_rfs_protocol_compliance();
     test_uim_coldboot_provisioning_and_recovery();
 #ifdef __cplusplus
+    test_wan_open_and_second_filter_rule();
     test_ims_verify_stop_and_dsds_and_voice();
 #endif
     return failures ? 1 : 0;
