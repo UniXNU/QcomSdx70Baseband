@@ -506,6 +506,143 @@ static void test_ipa_tables_wan_and_handshake(void)
         for (unsigned i = 0; i < 4u; ++i) CHECK(arena[0xb000 / 8u + i] == 0x10001ull);
         volatile int32_t pub3[12] = { 1, 3, 0, 0, 0, 0, 24, 0, 6, 4, 3, 0 };
         CHECK(marble_ipa_notify_txn(&cache, pub3, 4u, notif2, sizeof(notif2)) > 16u);
+
+        /* PR #21 regression 1: 0-rule clear 0x23 with optional TLV 0x15 omitted (0x11=2, 0x12=0, 0x13=0)
+         * parses as count == 0 cleanly (per SM8550 dataipa ipa_qmi_service.c:1522). */
+        {
+            uint8_t req23_no15[48];
+            struct ci_buf bn = { req23_no15, sizeof(req23_no15), 0, 0 };
+            ci_header(&bn, CI_QMI_REQUEST, 10u, 0x23u);
+            ci_tlv_u32(&bn, 0x11u, QCOM_IPA_V55_EP_WAN_TX);
+            ci_tlv_u32(&bn, 0x12u, 0u);
+            ci_tlv_u32(&bn, 0x13u, 0u);
+            const size_t no15_len = ci_finish(&bn);
+            struct ci_msg m_no15;
+            CHECK(ci_parse(req23_no15, no15_len, &m_no15) &&
+                  marble_stage_filters(&cache, &m_no15) == 0);
+            CHECK(cache.count == 0u && cache.generation == 4u);
+            unsigned used_no15[4] = { 7, 7, 7, 7 };
+            CHECK(marble_ipa_rule_tables(&cache, ((uint8_t *)arena) + marble_wan_bank_offset(1u),
+                                         MarbleWanBankBytes, used_no15) == 0);
+            CHECK(!used_no15[0] && !used_no15[1] && !used_no15[2] && !used_no15[3]);
+            CHECK(marble_wan_commands_bank(arena, MwArena, 1u, used_no15, wan_cmd2) == 0);
+            for (unsigned i = 0; i < 4u; ++i) CHECK(arena[0xb000 / 8u + i] == 0x10001ull);
+            volatile int32_t pub4[12] = { 1, 4, 0, 0, 0, 0, 30, 0, 6, 4, 4, 0 };
+            CHECK(marble_ipa_notify_txn(&cache, pub4, 5u, notif2, sizeof(notif2)) > 16u);
+
+            /* Negative: missing 0x15/0x16 with nonzero num_ipv4 or no 0x12/0x13 MUST still fail -3 */
+            struct ci_buf bbad = { req23_no15, sizeof(req23_no15), 0, 0 };
+            ci_header(&bbad, CI_QMI_REQUEST, 11u, 0x23u);
+            ci_tlv_u32(&bbad, 0x12u, 1u);
+            ci_tlv_u32(&bbad, 0x13u, 0u);
+            struct ci_msg mbad;
+            CHECK(ci_parse(req23_no15, ci_finish(&bbad), &mbad) &&
+                  marble_stage_filters(&cache, &mbad) == -3);
+            CHECK(cache.generation == 4u);
+
+            struct ci_buf bempty = { req23_no15, sizeof(req23_no15), 0, 0 };
+            ci_header(&bempty, CI_QMI_REQUEST, 12u, 0x23u);
+            CHECK(ci_parse(req23_no15, ci_finish(&bempty), &mbad) &&
+                  marble_stage_filters(&cache, &mbad) == -3);
+            CHECK(cache.generation == 4u);
+        }
+
+        /* PR #21 regression 2: VoLTE/IMS rule with is_mux_id_valid == 1 (mux_id = 5) and
+         * metadata_meq32 via TLV 0x16 (filter_spec_ex2_list) encodes cleanly per SM8550 dataipa
+         * (rmnet_ipa.c:748-750, 1012-1043; ipahal_fltrt.c:826-942); mux_id > 255 or dual
+         * 0x15+0x16 is rejected. */
+        {
+            uint8_t req23_ims[256];
+            struct ci_buf bi = { req23_ims, sizeof(req23_ims), 0, 0 };
+            ci_header(&bi, CI_QMI_REQUEST, 13u, 0x23u);
+            uint8_t ims_tlv[1 + MarbleRuleSize];
+            memset(ims_tlv, 0, sizeof(ims_tlv));
+            ims_tlv[0] = 1u;
+            ims_tlv[1 + 0] = 1u;       /* IPv6 */
+            ims_tlv[1 + 4] = 0x02u;    /* bitmap: protocol (bit 1) | metadata (bit 9) = 0x0202 */
+            ims_tlv[1 + 5] = 0x02u;
+            ims_tlv[1 + 8] = 1u;       /* protocol_eq_present */
+            ims_tlv[1 + 9] = 17u;      /* UDP */
+            ims_tlv[1 + 143] = 1u;     /* metadata_meq32_present */
+            ims_tlv[1 + 145] = 0x00u; ims_tlv[1 + 148] = 0xffu; /* mask 0xff000000 */
+            ims_tlv[1 + 149] = 0x00u; ims_tlv[1 + 152] = 0x05u; /* value mux 5 << 24 */
+            ims_tlv[1 + 158] = 1u;     /* rt_tbl_hdl_valid */
+            ims_tlv[1 + 159] = 2u;     /* route table 2 */
+            ims_tlv[1 + 163] = 1u;     /* is_mux_id_valid = 1 */
+            ims_tlv[1 + 164] = 5u;     /* mux_id = 5 */
+            ims_tlv[1 + 168] = 0x88u;  /* rule_id */
+            ci_u8(&bi, 0x16u); ci_u16(&bi, (uint16_t)sizeof(ims_tlv)); ci_put(&bi, ims_tlv, sizeof(ims_tlv));
+            struct ci_msg m_ims;
+            CHECK(ci_parse(req23_ims, ci_finish(&bi), &m_ims) &&
+                  marble_stage_filters(&cache, &m_ims) == 0);
+            CHECK(cache.count == 1u && cache.generation == 5u);
+            unsigned used_ims[4] = { 0, 0, 0, 0 };
+            CHECK(marble_ipa_rule_tables(&cache, ((uint8_t *)arena) + marble_wan_bank_offset(0u),
+                                         MarbleWanBankBytes, used_ims) == 0);
+            CHECK(used_ims[2] == 24u); /* 8 hdr + 8 extra (proto) + 8 metadata mask/val */
+
+            /* Invalid mux_id > 255 fails rule encoding */
+            uint8_t bad_mux_rule[MarbleRuleSize];
+            memcpy(bad_mux_rule, ims_tlv + 1u, MarbleRuleSize);
+            bad_mux_rule[164] = 0x00u; bad_mux_rule[165] = 0x01u; /* mux_id = 256 */
+            uint8_t hw_out[64];
+            CHECK(marble_ipa_rule(bad_mux_rule, 1u, hw_out, sizeof(hw_out)) == 0u);
+
+            /* Both 0x15 and 0x16 in one request MUST be rejected (-2) */
+            uint8_t req23_both[64];
+            struct ci_buf bboth = { req23_both, sizeof(req23_both), 0, 0 };
+            ci_header(&bboth, CI_QMI_REQUEST, 14u, 0x23u);
+            ci_u8(&bboth, 0x15u); ci_u16(&bboth, 1u); ci_u8(&bboth, 0u);
+            ci_u8(&bboth, 0x16u); ci_u16(&bboth, 1u); ci_u8(&bboth, 0u);
+            struct ci_msg mboth;
+            CHECK(ci_parse(req23_both, ci_finish(&bboth), &mboth) &&
+                  marble_stage_filters(&cache, &mboth) == -2);
+        }
+
+        /* PR #21 regression 3: Unencodable 0x23 rule returns explicit QMI FAILURE (never silent
+         * SUCCESS with missing 0x24) while preserving existing active WAN rules & generation. */
+        {
+            const struct MarbleFilterCache active_before = cache;
+            struct MarbleFilterCache staged = cache;
+            uint8_t req23_unsup[256];
+            struct ci_buf bu = { req23_unsup, sizeof(req23_unsup), 0, 0 };
+            ci_header(&bu, CI_QMI_REQUEST, 15u, 0x23u);
+            uint8_t unsup_tlv[1 + MarbleRuleSize];
+            memset(unsup_tlv, 0, sizeof(unsup_tlv));
+            unsup_tlv[0] = 1u;
+            unsup_tlv[1 + 0] = 0u;     /* IPv4 */
+            unsup_tlv[1 + 4] = 0x04u;  /* bitmap bit 2 = TC equation (not encoded by marble_ipa_rule) */
+            unsup_tlv[1 + 40] = 1u;    /* tc_eq_present */
+            unsup_tlv[1 + 158] = 1u;
+            unsup_tlv[1 + 159] = 1u;
+            unsup_tlv[1 + 168] = 0x99u;
+            ci_u8(&bu, 0x15u); ci_u16(&bu, (uint16_t)sizeof(unsup_tlv));
+            ci_put(&bu, unsup_tlv, sizeof(unsup_tlv));
+            struct ci_msg m_unsup;
+            CHECK(ci_parse(req23_unsup, ci_finish(&bu), &m_unsup));
+            CHECK(marble_stage_filters(&staged, &m_unsup) == 0);
+            unsigned used_unsup[4] = { 0, 0, 0, 0 };
+            CHECK(marble_ipa_rule_tables(&staged, ((uint8_t *)arena) + marble_wan_bank_offset(1u),
+                                         MarbleWanBankBytes, used_unsup) == -3);
+            /* Existing active cache remains completely untouched */
+            CHECK(cache.count == active_before.count &&
+                  cache.generation == active_before.generation &&
+                  memcmp(cache.rules[0], active_before.rules[0], MarbleRuleSize) == 0);
+            /* Error response MUST carry QMI_RESULT_FAILURE_V01 (1) + NOT_SUPPORTED (0x5e) and NO TLV 0x11 */
+            uint8_t err_rsp[32];
+            const size_t err_len = marble_filter_error_reply(m_unsup.txn, MarbleQmiErrNotSupported,
+                                                             err_rsp, sizeof(err_rsp));
+            struct ci_msg m_err;
+            uint16_t err_code = 0u, opt_len = 0u;
+            CHECK(err_len == 14u && ci_parse(err_rsp, err_len, &m_err) &&
+                  m_err.type == CI_QMI_RESPONSE && m_err.txn == 15u && m_err.id == 0x23u);
+            CHECK(ci_result(&m_err, &err_code) == -1 && err_code == MarbleQmiErrNotSupported);
+            CHECK(ci_find(&m_err, 0x11u, &opt_len) == NULL);
+            /* Zero error argument falls back to IPA_QMI_ERR_INTERNAL_V01 (3) */
+            const size_t int_len = marble_filter_error_reply(16u, 0u, err_rsp, sizeof(err_rsp));
+            CHECK(int_len == 14u && ci_parse(err_rsp, int_len, &m_err) &&
+                  ci_result(&m_err, &err_code) == -1 && err_code == MarbleQmiErrInternal);
+        }
     }
     free(arena);
 
@@ -1602,6 +1739,51 @@ static void test_mpss_proxy_votes_and_irq_wait(void)
     CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_WAN_IDLE_MS);
     ws.sim_fast_scan = 0u;
     CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_STEADY_MS);
+
+    /* PR #21 regression: SMP2P_FATAL TX drain + admission block prevents 200 Hz (5 ms) spin.
+     * Reproduce live soak #51697763096: GLINK nominally open (glink_up=1, broken=0) with 15
+     * queued TX packets -> SMP2P_FATAL sets QCOM_SDX70_SLAVE_FATAL -> drainTxQueue() clears
+     * tx_pending to 0, qrtrEmit() rejects new packets, and worker returns 100 ms (NOT 5 ms). */
+    {
+        uint32_t slave_flags = 0u;
+        uint32_t tx_count = 15u;
+        CHECK(qcom_sdx70_tx_can_accept(slave_flags) == 1);
+        CHECK(qcom_sdx70_tx_should_drain(slave_flags, 1u, 0u) == 0);
+        CHECK(qcom_sdx70_tx_should_drain(slave_flags, 0u, 0u) == 1);
+        CHECK(qcom_sdx70_tx_should_drain(slave_flags, 1u, 1u) == 1);
+
+        /* Before fatal: glink_up=1 + tx_pending=1 legitimately polls at 5 ms */
+        QcomSdx70WorkerState fatal_ws;
+        memset(&fatal_ws, 0, sizeof(fatal_ws));
+        fatal_ws.glink_up = 1u;
+        fatal_ws.tx_pending = tx_count ? 1u : 0u;
+        CHECK(qcom_sdx70_worker_timeout_ms(&fatal_ws) == QCOM_SDX70_WAIT_PENDING_MS);
+
+        /* MPSS asserts SMP2P_FATAL while GLINK stays nominally open (glink_up=1, broken=0) */
+        slave_flags |= QCOM_SDX70_SLAVE_FATAL;
+        CHECK(qcom_sdx70_tx_can_accept(slave_flags) == 0);
+        CHECK(qcom_sdx70_tx_should_drain(slave_flags, 1u, 0u) == 1);
+        if (qcom_sdx70_tx_should_drain(slave_flags, 1u, 0u)) tx_count = 0u;
+        /* New TX attempt while fatal is rejected -> tx_count stays 0 */
+        if (qcom_sdx70_tx_can_accept(slave_flags)) tx_count++;
+        CHECK(tx_count == 0u);
+
+        /* After fatal drain, timeout MUST be 100 ms steady (never 5 ms or 2 ms), even if
+         * glink drops, ipa_boot_pending was set, or wan_tx_inflight was active. */
+        fatal_ws.tx_pending = tx_count ? 1u : 0u;
+        fatal_ws.mpss_fatal = !qcom_sdx70_tx_can_accept(slave_flags) ? 1u : 0u;
+        CHECK(qcom_sdx70_worker_timeout_ms(&fatal_ws) == QCOM_SDX70_WAIT_STEADY_MS);
+        CHECK(qcom_sdx70_worker_timeout_ms(&fatal_ws) != QCOM_SDX70_WAIT_PENDING_MS);
+        fatal_ws.glink_up = 0u;
+        fatal_ws.ipa_boot_pending = 1u;
+        fatal_ws.wan_tx_inflight = 1u;
+        CHECK(qcom_sdx70_worker_timeout_ms(&fatal_ws) == QCOM_SDX70_WAIT_STEADY_MS);
+
+        /* Modem recovery clears QCOM_SDX70_SLAVE_FATAL -> TX admission resumes cleanly */
+        slave_flags &= ~QCOM_SDX70_SLAVE_FATAL;
+        CHECK(qcom_sdx70_tx_can_accept(slave_flags) == 1);
+        CHECK(qcom_sdx70_tx_should_drain(slave_flags, 1u, 0u) == 0);
+    }
 
     /* WAN burst hold window boundaries */
     CHECK(qcom_sdx70_wan_burst_active(1000ull, 0ull) == 0u);

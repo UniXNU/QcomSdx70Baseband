@@ -19,6 +19,9 @@ extern "C" {
 #define QCOM_SDX70_SMP2P_HANDOVER     (1u << 2)
 #define QCOM_SDX70_SMP2P_STOP_ACK     (1u << 3)
 
+/* Latched MPSS slave-state bit set on SMP2P_FATAL (mirrors QcomSdx70Mpss.cpp kFatal). */
+#define QCOM_SDX70_SLAVE_FATAL        (1u << 31)
+
 /* Interrupt-driven MPSS worker idle fallback timeouts (milliseconds). */
 #define QCOM_SDX70_WAIT_ACTIVE_MS     2u   /* GLINK bring-up or active WAN TX/RX burst */
 #define QCOM_SDX70_WAIT_PENDING_MS    5u   /* awaiting handover, TX backpressure, or IPA init */
@@ -129,6 +132,23 @@ static inline void qcom_sdx70_proxy_commit_release(QcomSdx70ProxyVotes *s, int i
     s->release_count++;
 }
 
+/* TX queue admission & drain policy: refuse new TX while MPSS is fatal and drain
+ * queued TX packets whenever MPSS is fatal or GLINK is down/broken so a stale
+ * gTxCount can never lock the worker into a 5 ms (200 Hz) retry spin. */
+static inline int qcom_sdx70_tx_can_accept(uint32_t slave_flags)
+{
+    return (slave_flags & QCOM_SDX70_SLAVE_FATAL) == 0u ? 1 : 0;
+}
+
+static inline int qcom_sdx70_tx_should_drain(uint32_t slave_flags,
+                                             uint8_t glink_up,
+                                             uint8_t glink_broken)
+{
+    return ((slave_flags & QCOM_SDX70_SLAVE_FATAL) != 0u ||
+            !glink_up ||
+            glink_broken != 0u) ? 1 : 0;
+}
+
 typedef struct {
     uint8_t glink_up;
     uint8_t proxy_votes_held;
@@ -138,6 +158,7 @@ typedef struct {
     uint8_t wan_open;
     uint8_t wan_tx_inflight;
     uint8_t wan_burst_active;
+    uint8_t mpss_fatal;
 } QcomSdx70WorkerState;
 
 static inline uint8_t qcom_sdx70_wan_burst_active(uint64_t now_ms, uint64_t last_activity_ms)
@@ -149,6 +170,8 @@ static inline uint8_t qcom_sdx70_wan_burst_active(uint64_t now_ms, uint64_t last
 static inline uint32_t qcom_sdx70_worker_timeout_ms(const QcomSdx70WorkerState *st)
 {
     if (!st) return QCOM_SDX70_WAIT_ACTIVE_MS;
+    if (st->mpss_fatal)
+        return QCOM_SDX70_WAIT_STEADY_MS;
     if (!st->glink_up || st->wan_tx_inflight || st->wan_burst_active)
         return QCOM_SDX70_WAIT_ACTIVE_MS;
     if (st->proxy_votes_held || st->tx_pending || st->ipa_boot_pending)

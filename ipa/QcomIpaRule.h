@@ -2,16 +2,22 @@
 #pragma once
 #include "QcomIpaFilter.h"
 
-// Convert one v01 filter_spec_ex to an IPA 5.1 rule. Caller supplies
+// Convert one v01 filter_spec_ex/ex2 to an IPA v5.1/v5.5 rule. Caller supplies
 // priority in the original per-family order, before hash table splitting.
-// Only emit the equation types verified on marble. Never drop an equation.
+// Only emit the equation types verified on marble/SM8550. Never drop an equation.
+// Per SM8550 dataipa (rmnet_ipa.c:748-750, 1012-1043; ipahal_fltrt.c:826-942;
+// ipahal_fltrt_i.h:423-441), struct ipa5_5_flt_rule_hw_hdr has no mux_id field:
+// Q6 UL rules carry any QMAP mux matching inside eq_attrib.metadata_meq32 (r[143]),
+// while is_mux_id_valid (r[163]) / mux_id (r[164..167], <=255 per ipa_qmi_service_v01.h)
+// is informational metadata that rmnet_ipa does not pass to ipa3_add_flt_rule().
 static inline size_t marble_ipa_rule(const uint8_t r[MarbleRuleSize],
                                      unsigned priority, uint8_t *out, size_t room)
 {
     const unsigned bitmap=r[4]|(r[5]<<8);
     const unsigned action=ci_le32(r+154), route=ci_le32(r+159), id=ci_le32(r+168);
     if (ci_le32(r)>1 || !bitmap || priority>255 || id>=1023 || action>3 ||
-        r[158]!=1 || route>=19 || r[163] || r[172]>1) return 0;
+        r[158]!=1 || route>=19 || r[163]>1 || (r[163] && ci_le32(r+164)>255u) ||
+        r[172]>1) return 0;
     // Pure ACK, protocol, offset MEQ32, IHL MEQ32, metadata, IHL EQ16.
     if (r[6]>1 || r[8]>1 || r[21]>1 || r[57]>1 || r[143]>1 || r[47]>1 ||
         r[10] || r[40] || r[42] || r[51] || r[76] || r[153]) return 0;
