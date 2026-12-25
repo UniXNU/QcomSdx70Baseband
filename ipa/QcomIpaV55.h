@@ -77,6 +77,8 @@ extern "C" {
 #define QCOM_IPA_REG_DST_RSRC_BASE        0x0600u
 #define QCOM_IPA_REG_ENDP_BASE            0x1000u
 #define QCOM_IPA_REG_ENDP_STRIDE          0x0080u
+/* AP EE0 IPA_IRQ_STTS (0xc008 + 0x1000 * GSI_EE_AP, torvalds/linux ipa_reg-v5.5.c:483). */
+#define QCOM_IPA_REG_IRQ_STTS             0x0000c008u
 
 /* SM8550 apps_smmu (0x15000000) context bank fault GIC INTID (32 + SPI).
  * Verified against torvalds/linux/arch/arm64/boot/dts/qcom/sm8550.dtsi:

@@ -18,7 +18,7 @@ extern "C" {
 #define QCOM_SDX70_DIAG_TFTP_HITS_MAX    8u
 #define QCOM_SDX70_DIAG_TFTP_PATH_MAX    128u
 #define QCOM_SDX70_DIAG_REASON_MAX       24u
-#define QCOM_SDX70_DIAG_CRASH_MAX        160u
+#define QCOM_SDX70_DIAG_CRASH_MAX        256u
 
 struct QcomSdx70DiagCard {
     int32_t card_state;   /* QMI UIM card_state (0=absent,1=present,2=err,3=restricted), -1=missing */
@@ -99,6 +99,33 @@ struct QcomSdx70Diag {
     uint32_t smp2p_transitions;
     char mpss_crash[QCOM_SDX70_DIAG_CRASH_MAX];
 
+    uint32_t wan_st;
+    uint32_t wan_err;
+    uint32_t wan_rx;
+    uint32_t wan_tx;
+    uint32_t wan_gsi_glob;
+    uint32_t wan_gsi_err;
+    uint32_t wan_reg_off;
+    uint32_t wan_reg_got;
+
+    int32_t smmu_bank;
+    uint32_t smmu_fsr;
+    uint32_t smmu_fsyndr0;
+    uint32_t smmu_far_lo;
+    uint32_t smmu_far_hi;
+    uint32_t smmu_faults;
+    int32_t smmu_uc_slot;
+    uint32_t smmu_uc_smr;
+    uint32_t smmu_uc_s2cr;
+    uint32_t smmu_uc_matches;
+
+    uint32_t ipa_smp2p_in;
+    uint32_t ipa_smp2p_out;
+    uint32_t ipa_hw_valid; /* bit 0: irq_stts captured, bit 1: gsi_glob/err captured */
+    uint32_t ipa_irq_stts;
+    uint32_t ipa_gsi_glob;
+    uint32_t ipa_gsi_err;
+
     uint32_t rmtfs_opens;
     uint32_t rmtfs_reads;
     uint32_t rmtfs_writes;
@@ -155,6 +182,8 @@ static inline void qcom_sdx70_diag_init(struct QcomSdx70Diag *d)
     d->uim_prov_rc = -1;
     d->uim_prov_slot = 0;
     d->uim_prov_mode = -1;
+    d->smmu_bank = -1;
+    d->smmu_uc_slot = -1;
 }
 
 static inline int qcom_sdx70_diag_streq(const char *a, const char *b)
@@ -333,6 +362,174 @@ static inline void qcom_sdx70_diag_format_link(const struct QcomSdx70Diag *d, ch
     pos = qcom_sdx70_diag_fmt_u32(out, pos, cap, d->glink_tx_messages);
     pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " drop=");
     (void)qcom_sdx70_diag_fmt_u32(out, pos, cap, d->glink_dropped);
+}
+
+static inline size_t qcom_sdx70_diag_fmt_hex64(char *dst, size_t pos, size_t cap,
+                                               uint32_t hi, uint32_t lo)
+{
+    static const char hex[] = "0123456789abcdef";
+    char tmp[17];
+    size_t n = 0u;
+    uint64_t val = ((uint64_t)hi << 32) | (uint64_t)lo;
+    do {
+        tmp[n++] = hex[val & 0xfu];
+        val >>= 4u;
+    } while (val != 0u);
+    while (n > 0u && pos + 1u < cap) {
+        dst[pos++] = tmp[--n];
+    }
+    if (cap) dst[pos] = '\0';
+    return pos;
+}
+
+static inline void qcom_sdx70_diag_set_wan(struct QcomSdx70Diag *d,
+                                           uint32_t st, uint32_t err,
+                                           uint32_t rx, uint32_t tx,
+                                           uint32_t gsi_glob, uint32_t gsi_err,
+                                           uint32_t reg_off, uint32_t reg_got)
+{
+    if (!d) return;
+    if (d->wan_st != st || d->wan_err != err || d->wan_rx != rx || d->wan_tx != tx ||
+        d->wan_gsi_glob != gsi_glob || d->wan_gsi_err != gsi_err ||
+        d->wan_reg_off != reg_off || d->wan_reg_got != reg_got) {
+        d->dirty = 1u;
+    }
+    d->wan_st = st;
+    d->wan_err = err;
+    d->wan_rx = rx;
+    d->wan_tx = tx;
+    d->wan_gsi_glob = gsi_glob;
+    d->wan_gsi_err = gsi_err;
+    d->wan_reg_off = reg_off;
+    d->wan_reg_got = reg_got;
+}
+
+static inline void qcom_sdx70_diag_set_smmu(struct QcomSdx70Diag *d,
+                                            int32_t bank, uint32_t fsr, uint32_t fsyndr0,
+                                            uint32_t far_hi, uint32_t far_lo, uint32_t faults,
+                                            int32_t uc_slot, uint32_t uc_smr,
+                                            uint32_t uc_s2cr, uint32_t uc_matches)
+{
+    if (!d) return;
+    if (d->smmu_bank != bank || d->smmu_fsr != fsr || d->smmu_fsyndr0 != fsyndr0 ||
+        d->smmu_far_hi != far_hi || d->smmu_far_lo != far_lo || d->smmu_faults != faults ||
+        d->smmu_uc_slot != uc_slot || d->smmu_uc_smr != uc_smr ||
+        d->smmu_uc_s2cr != uc_s2cr || d->smmu_uc_matches != uc_matches) {
+        d->dirty = 1u;
+    }
+    d->smmu_bank = bank;
+    d->smmu_fsr = fsr;
+    d->smmu_fsyndr0 = fsyndr0;
+    d->smmu_far_hi = far_hi;
+    d->smmu_far_lo = far_lo;
+    d->smmu_faults = faults;
+    d->smmu_uc_slot = uc_slot;
+    d->smmu_uc_smr = uc_smr;
+    d->smmu_uc_s2cr = uc_s2cr;
+    d->smmu_uc_matches = uc_matches;
+}
+
+static inline void qcom_sdx70_diag_set_ipa_hw(struct QcomSdx70Diag *d,
+                                              uint32_t smp2p_in, uint32_t smp2p_out,
+                                              uint32_t valid, uint32_t irq_stts,
+                                              uint32_t gsi_glob, uint32_t gsi_err)
+{
+    if (!d) return;
+    if (d->ipa_smp2p_in != smp2p_in || d->ipa_smp2p_out != smp2p_out ||
+        d->ipa_hw_valid != valid || d->ipa_irq_stts != irq_stts ||
+        d->ipa_gsi_glob != gsi_glob || d->ipa_gsi_err != gsi_err) {
+        d->dirty = 1u;
+    }
+    d->ipa_smp2p_in = smp2p_in;
+    d->ipa_smp2p_out = smp2p_out;
+    d->ipa_hw_valid = valid;
+    d->ipa_irq_stts = irq_stts;
+    d->ipa_gsi_glob = gsi_glob;
+    d->ipa_gsi_err = gsi_err;
+}
+
+static inline void qcom_sdx70_diag_format_wan(const struct QcomSdx70Diag *d, char *out, size_t cap)
+{
+    if (!out || !cap) return;
+    out[0] = '\0';
+    if (!d) return;
+    size_t pos = 0u;
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, "st=");
+    pos = qcom_sdx70_diag_fmt_u32(out, pos, cap, d->wan_st);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " err=");
+    pos = qcom_sdx70_diag_fmt_u32(out, pos, cap, d->wan_err);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " rx=");
+    pos = qcom_sdx70_diag_fmt_u32(out, pos, cap, d->wan_rx);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " tx=");
+    pos = qcom_sdx70_diag_fmt_u32(out, pos, cap, d->wan_tx);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " gsi=0x");
+    pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->wan_gsi_glob);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, "/0x");
+    pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->wan_gsi_err);
+    if (d->wan_err || d->wan_reg_off) {
+        pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " reg=0x");
+        pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->wan_reg_off);
+        pos = qcom_sdx70_diag_fmt_str(out, pos, cap, ":0x");
+        (void)qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->wan_reg_got);
+    }
+}
+
+static inline void qcom_sdx70_diag_format_smmu(const struct QcomSdx70Diag *d, char *out, size_t cap)
+{
+    if (!out || !cap) return;
+    out[0] = '\0';
+    if (!d) return;
+    size_t pos = 0u;
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, "b=");
+    pos = qcom_sdx70_diag_fmt_i32(out, pos, cap, d->smmu_bank);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " fsr=0x");
+    pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->smmu_fsr);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " syn=0x");
+    pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->smmu_fsyndr0);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " far=0x");
+    pos = qcom_sdx70_diag_fmt_hex64(out, pos, cap, d->smmu_far_hi, d->smmu_far_lo);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " f=");
+    pos = qcom_sdx70_diag_fmt_u32(out, pos, cap, d->smmu_faults);
+    if (d->smmu_uc_matches) {
+        pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " uc=");
+        pos = qcom_sdx70_diag_fmt_i32(out, pos, cap, d->smmu_uc_slot);
+        pos = qcom_sdx70_diag_fmt_str(out, pos, cap, "/0x");
+        pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->smmu_uc_smr);
+        pos = qcom_sdx70_diag_fmt_str(out, pos, cap, "/0x");
+        pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->smmu_uc_s2cr);
+        if (d->smmu_uc_matches > 1u) {
+            pos = qcom_sdx70_diag_fmt_str(out, pos, cap, "x");
+            (void)qcom_sdx70_diag_fmt_u32(out, pos, cap, d->smmu_uc_matches);
+        }
+    } else {
+        (void)qcom_sdx70_diag_fmt_str(out, pos, cap, " uc=miss");
+    }
+}
+
+static inline void qcom_sdx70_diag_format_ipa_hw(const struct QcomSdx70Diag *d, char *out, size_t cap)
+{
+    if (!out || !cap) return;
+    out[0] = '\0';
+    if (!d) return;
+    size_t pos = 0u;
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, "in=0x");
+    pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->ipa_smp2p_in);
+    pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " out=0x");
+    pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->ipa_smp2p_out);
+    if (d->ipa_hw_valid & 1u) {
+        pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " irq=0x");
+        pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->ipa_irq_stts);
+    } else {
+        pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " irq=na");
+    }
+    if (d->ipa_hw_valid & 2u) {
+        pos = qcom_sdx70_diag_fmt_str(out, pos, cap, " gsi=0x");
+        pos = qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->ipa_gsi_glob);
+        pos = qcom_sdx70_diag_fmt_str(out, pos, cap, "/0x");
+        (void)qcom_sdx70_diag_fmt_hex32(out, pos, cap, d->ipa_gsi_err);
+    } else {
+        (void)qcom_sdx70_diag_fmt_str(out, pos, cap, " gsi=na");
+    }
 }
 
 static inline void qcom_sdx70_diag_format_smp2p(const struct QcomSdx70Diag *d, char *out, size_t cap)

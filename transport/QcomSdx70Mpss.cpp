@@ -300,6 +300,14 @@ static int gIpaSmp2pOut = -1;
 static bool gIpaSmp2pSeen = false;
 static uint32_t gIpaSmp2pLastIn = 0;
 static bool gIpaFwLoaded = false;
+static bool gIpaMmioClocked = false;
+static uint32_t gCrashIpaHwValid = 0;
+static uint32_t gCrashIpaIrqStts = 0;
+static uint32_t gCrashGsiGlob = 0;
+static uint32_t gCrashGsiErr = 0;
+static uint32_t gIpaSmmuFarHi = 0;
+static uint32_t gIpaSmmuFarLo = 0;
+static struct qcom_apps_smmu_sid_info gIpaUcSmmuInfo = { -1, 0u, 0u, 0u };
 static unsigned radioSeconds = 0;
 
 static MmioWindow gSmemW, gMutexW, gIpccW, gRscW, gQmpW, gLowMetaW, ipaConfig, ipaGsi, ipaSmmu;
@@ -837,6 +845,8 @@ static int openAndSendQmpLoadState()
     return 0;
 }
 
+static void scanIpaUcSmmuInfo();
+static void captureIpaCrashHwState();
 static int bringUpIpaStackV55();
 static void reconcileControl();
 static void syncDiagAndPublish(bool force);
@@ -902,6 +912,8 @@ static void pollSmp2p()
     if (fatalNow) gSlave |= kFatal;
     if (fatalNow && (!wasFatal || !gCrashReasonRead)) {
         readMpssCrashReason();
+        scanIpaUcSmmuInfo();
+        captureIpaCrashHwState();
         reconcileControl();
         syncDiagAndPublish(true);
     }
@@ -1123,9 +1135,36 @@ static void ipaFault(void *)
     if (ipaSmmu.va) {
         const uint32_t cb = (ipaSmmuDom.pages + ipaSmmuDom.bank) * 4096u;
         native_ipa_ap[9] = int32_t(rd(ipaSmmu, cb + 0x58u));
+        gIpaSmmuFarLo = rd(ipaSmmu, cb + 0x60u);
+        gIpaSmmuFarHi = rd(ipaSmmu, cb + 0x64u);
         native_ipa_ap[10] = int32_t(rd(ipaSmmu, cb + 0x68u));
     }
     __atomic_add_fetch(&native_ipa_ap[11], 1, __ATOMIC_RELEASE);
+}
+
+static void scanIpaUcSmmuInfo()
+{
+    if (!ipaSmmu.va) return;
+    const qcom_apps_smmu_io io = { nullptr, smmuReadBridge, smmuWriteBridge,
+                                   smmuLockBridge, smmuUnlockBridge };
+    struct qcom_apps_smmu_sid_info info = { -1, 0u, 0u, 0u };
+    if (qcom_apps_smmu_find_sid(&io, QCOM_IPA_V55_SID_UC, &info) == 0)
+        gIpaUcSmmuInfo = info;
+}
+
+static void captureIpaCrashHwState()
+{
+    uint32_t valid = 0u;
+    if (ipaConfig.va && gIpaMmioClocked) {
+        gCrashIpaIrqStts = rd(ipaConfig, QCOM_IPA_REG_IRQ_STTS);
+        valid |= 1u;
+    }
+    if (ipaGsi.va && native_ipa_gsi[0] >= 1) {
+        gCrashGsiGlob = rd(ipaGsi, QcomGsiGlobIrq);
+        gCrashGsiErr = rd(ipaGsi, QcomGsiErrorLog);
+        valid |= 2u;
+    }
+    gCrashIpaHwValid = valid;
 }
 
 static const ArmSmmu4KIo ipaIo = {
@@ -1407,6 +1446,7 @@ static int ipaActivateSmmuV55(uint32_t smem_item_off, uint32_t smem_item_size)
     v[1] = rc;
     if (!rc) {
         v[0] = 6;
+        scanIpaUcSmmuInfo();
         IOLog("[sdx70] IPA SMMU active bank=%u asid=%u slot=%u intid=%u pa=%#llx arena=%#x\n",
               ipaSmmuDom.bank, ipaSmmuDom.asid, ipaSmmuDom.slots[0], ipaFaultIntid,
               (unsigned long long)pa, arena);
@@ -1642,6 +1682,7 @@ static int ipaCommandTest(uint32_t *out_flavor, uint32_t *out_shared)
         IOLog("[sdx70] IPA v5.5 flavor/shared invalid flavor=%#x shared=%#x\n", flavor, shared);
         return -ENODEV;
     }
+    gIpaMmioClocked = true;
     if (out_flavor) *out_flavor = flavor;
     if (out_shared) *out_shared = shared;
 
@@ -2089,6 +2130,36 @@ static void syncDiagAndPublish(bool force)
                              gGlink.dropped,
                              gLastSmp2pVal,
                              gSmp2pTransitions);
+    qcom_sdx70_diag_set_wan(&gDiag,
+                            native_xigua_wan[1],
+                            native_xigua_wan[2],
+                            native_xigua_wan[14],
+                            native_xigua_wan[16],
+                            native_xigua_wan[11],
+                            native_xigua_wan[12],
+                            native_xigua_wan[4],
+                            native_xigua_wan[6]);
+    qcom_sdx70_diag_set_smmu(&gDiag,
+                             native_ipa_ap[0] >= 2 ? native_ipa_ap[3] : -1,
+                             uint32_t(native_ipa_ap[9]),
+                             uint32_t(native_ipa_ap[10]),
+                             gIpaSmmuFarHi,
+                             gIpaSmmuFarLo,
+                             uint32_t(native_ipa_ap[11]),
+                             gIpaUcSmmuInfo.slot,
+                             gIpaUcSmmuInfo.smr,
+                             gIpaUcSmmuInfo.s2cr,
+                             gIpaUcSmmuInfo.matches);
+    const uint32_t ipaOutVal = (gIpaSmp2pOut >= 0)
+        ? uint32_t(qcom_smp2p_out_value(&gSmp2p, gIpaSmp2pOut))
+        : 0u;
+    qcom_sdx70_diag_set_ipa_hw(&gDiag,
+                               gIpaSmp2pLastIn,
+                               ipaOutVal,
+                               gCrashIpaHwValid,
+                               gCrashIpaIrqStts,
+                               gCrashGsiGlob,
+                               gCrashGsiErr);
     if (gDiag.rmtfs_opens != gRmtfs.opens || gDiag.rmtfs_reads != gRmtfs.reads ||
         gDiag.rmtfs_writes != gRmtfs.writes || gDiag.rmtfs_errors != gRmtfs.errors ||
         gDiag.tftp_rrq != gTftp.rrq_count || gDiag.tftp_wrq != gTftp.wrq_count ||

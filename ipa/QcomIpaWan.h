@@ -38,8 +38,10 @@ struct MwRegister { unsigned offset, value; };
 static const struct MwRegister mwProducer[] = {
     {8,0},{12,0},{16,0x44},{20,1},{32,0},{36,0},{52,0},{56,0},{60,4},{64,0}
 };
+/* Official SM8550 dataipa [IPA_5_5][IPA_CLIENT_APPS_WAN_CONS] (ipa_utils.c:5308-5314)
+ * assigns ep 24 (ch 1) to IPA_v5_5_GROUP_DL = 1 (ENDP_INIT_RSRC_GRP at +0x38 = 56). */
 static const struct MwRegister mwConsumer[] = {
-    {8,0},{16,0x2800c4},{20,0xb},{24,0xff000000},{36,0},{44,0},{56,0},{64,0}
+    {8,0},{16,0x2800c4},{20,0xb},{24,0xff000000},{36,0},{44,0},{56,1},{64,0}
 };
 /* AP WAN consumer uses generator 1 (1 ms) with 31 ms head-of-line timeout.
  * IPA v5.5 QTIME_TIMESTAMP_CFG (0x4ac): bits 7:0 are reserved RO=0 (DPL fields

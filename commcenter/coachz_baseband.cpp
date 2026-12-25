@@ -1837,7 +1837,7 @@ extern "C" void coachz_baseband_publish_diag(const struct QcomSdx70Diag *d)
   IOLockUnlock(bb_lock);
   if (!svc) return;
 
-  OSDictionary *dict = OSDictionary::withCapacity(36);
+  OSDictionary *dict = OSDictionary::withCapacity(40);
   if (!dict) {
     svc->release();
     return;
@@ -1857,7 +1857,7 @@ extern "C" void coachz_baseband_publish_diag(const struct QcomSdx70Diag *d)
   bb_diag_set_str(dict, "radio_skip_reason", d->radio_skip_reason[0] ? d->radio_skip_reason : "none");
   bb_diag_set_str(dict, "mpss_crash", d->mpss_crash[0] ? d->mpss_crash : "none");
 
-  char buf[160];
+  char buf[192];
   for (unsigned i = 0; i < 2u; ++i) {
     const struct QcomSdx70DiagCard &c = d->card[i];
     snprintf(buf, sizeof(buf),
@@ -1907,6 +1907,15 @@ extern "C" void coachz_baseband_publish_diag(const struct QcomSdx70Diag *d)
 
   qcom_sdx70_diag_format_smp2p(d, buf, sizeof(buf));
   bb_diag_set_str(dict, "smp2p_val", buf);
+
+  qcom_sdx70_diag_format_wan(d, buf, sizeof(buf));
+  bb_diag_set_str(dict, "wan", buf);
+
+  qcom_sdx70_diag_format_smmu(d, buf, sizeof(buf));
+  bb_diag_set_str(dict, "smmu", buf);
+
+  qcom_sdx70_diag_format_ipa_hw(d, buf, sizeof(buf));
+  bb_diag_set_str(dict, "ipa_hw", buf);
 
   snprintf(buf, sizeof(buf), "o=%u r=%u w=%u e=%u",
            d->rmtfs_opens, d->rmtfs_reads, d->rmtfs_writes, d->rmtfs_errors);

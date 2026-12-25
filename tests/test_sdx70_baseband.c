@@ -221,6 +221,18 @@ static void test_ipa_v55(void)
     CHECK(rings[2].channel == 11u && rings[2].endpoint == 2u  && rings[2].tx == 1u);
     CHECK(rings[3].channel == 1u  && rings[3].endpoint == 24u && rings[3].tx == 0u);
     CHECK(QCOM_IPA_V55_EP_MODEM_AP_RX == 22u && QCOM_IPA_V55_EP_WAN_RX == 24u);
+    CHECK(QCOM_IPA_REG_IRQ_STTS == 0x0000c008u);
+    /* APPS_WAN_CONS (ep 24) must select IPA_v5_5_GROUP_DL = 1 at ENDP_INIT_RSRC_GRP (+0x38 = 56). */
+    {
+        unsigned found_rsrc = 0u;
+        for (unsigned i = 0; i < sizeof(mwConsumer) / sizeof(*mwConsumer); ++i) {
+            if (mwConsumer[i].offset == 56u) {
+                CHECK(mwConsumer[i].value == 1u);
+                found_rsrc++;
+            }
+        }
+        CHECK(found_rsrc == 1u);
+    }
 
     /* IPA v5.5 INIT_DRIVER QMI message TLVs (cold boot omits TLV 0x18 is_ssr_bootup) */
     uint8_t qmi[256];
@@ -717,6 +729,22 @@ static void test_smmu_4k_sid_0x4a0(void)
     struct qcom_apps_smmu_domain dom;
     const uint16_t bad_uc = QCOM_IPA_V55_SID_UC;
     CHECK(qcom_apps_smmu_pick(&io, &bad_uc, NULL, 1u, &dom) < 0);
+
+    /* Read-only SID 0x4a2 scan: absent initially, then detects masked SMR match without modifying regs. */
+    struct qcom_apps_smmu_sid_info uc_info;
+    CHECK(qcom_apps_smmu_find_sid(&io, QCOM_IPA_V55_SID_UC, &uc_info) == 0);
+    CHECK(uc_info.slot == -1 && uc_info.matches == 0u && fs->lock_count == 1u && fs->unlock_count == 1u);
+    fs->regs[(0x800u + 5u * 4u) / 4u] = (1u << 31) | (0x0002u << 16) | QCOM_IPA_V55_SID_AP;
+    fs->regs[(0xc00u + 5u * 4u) / 4u] = (1u << 16) | 3u;
+    CHECK(qcom_apps_smmu_find_sid(&io, QCOM_IPA_V55_SID_UC, &uc_info) == 0);
+    CHECK(uc_info.slot == 5 && uc_info.matches == 1u &&
+          uc_info.smr == ((1u << 31) | (0x0002u << 16) | QCOM_IPA_V55_SID_AP) &&
+          uc_info.s2cr == ((1u << 16) | 3u) &&
+          fs->lock_count == 2u && fs->unlock_count == 2u);
+    fs->regs[(0x800u + 5u * 4u) / 4u] = 0u;
+    fs->regs[(0xc00u + 5u * 4u) / 4u] = 0u;
+    fs->lock_count = 0u;
+    fs->unlock_count = 0u;
 
     const uint16_t good_ap = QCOM_IPA_V55_SID_AP;
     CHECK(qcom_apps_smmu_pick(&io, &good_ap, NULL, 1u, &dom) == 0);
@@ -1714,8 +1742,15 @@ static void test_sdx70_diag_snapshot(void)
     const char unterminated[8] = { 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H' };
     qcom_sdx70_diag_record_mpss_crash(&d, unterminated, 5u);
     CHECK(d.dirty == 1u && strcmp(d.mpss_crash, "ABCDE") == 0);
+    /* Realistic >160-byte IPA fatal assert with FEC_ADDR must NOT truncate now that CRASH_MAX == 256 */
+    const char fec_crash[] =
+        "ipa_hal.c:2919:IPA Assert: !(ipa_hal.irq.irq_stts_fatal.value & IPA_CFG_HW_FATAL_IRQ_ENABLED_MASK) "
+        "failed: Received FATAL IPA IRQ. IRQ_STTS: 0x00000001, FEC_ADDR: 0x12345678, DATA: 0xdeadbeef";
+    CHECK(strlen(fec_crash) > 160u && strlen(fec_crash) < QCOM_SDX70_DIAG_CRASH_MAX);
+    qcom_sdx70_diag_record_mpss_crash(&d, fec_crash, strlen(fec_crash));
+    CHECK(d.dirty == 1u && strcmp(d.mpss_crash, fec_crash) == 0);
     /* Overlong crash reason truncates cleanly to QCOM_SDX70_DIAG_CRASH_MAX - 1 */
-    char long_crash[220];
+    char long_crash[320];
     memset(long_crash, 'C', sizeof(long_crash));
     long_crash[2] = '\x7f';
     qcom_sdx70_diag_record_mpss_crash(&d, long_crash, sizeof(long_crash));
@@ -1745,6 +1780,37 @@ static void test_sdx70_diag_snapshot(void)
     qcom_sdx70_diag_set_link(&d, 0u, 1u, 0u, 0u, INT32_MIN, 0u, 0u, 0u, 0u, 0u);
     qcom_sdx70_diag_format_link(&d, link_buf, sizeof(link_buf));
     CHECK(strcmp(link_buf, "slave=0x0 glink=1/0 txq=0/-2147483648 rx=0 tx=0 drop=0") == 0);
+
+    /* WAN, SMMU, and IPA HW telemetry formatting & dirty tracking */
+    d.dirty = 0u;
+    qcom_sdx70_diag_set_wan(&d, 5u, 0u, 12u, 3u, 0x10u, 0x20u, 0u, 0u);
+    CHECK(d.dirty == 1u);
+    d.dirty = 0u;
+    qcom_sdx70_diag_set_wan(&d, 5u, 0u, 12u, 3u, 0x10u, 0x20u, 0u, 0u);
+    CHECK(d.dirty == 0u);
+    qcom_sdx70_diag_format_wan(&d, link_buf, sizeof(link_buf));
+    CHECK(strcmp(link_buf, "st=5 err=0 rx=12 tx=3 gsi=0x10/0x20") == 0);
+    qcom_sdx70_diag_set_wan(&d, 1u, 5u, 0u, 0u, 0u, 0u, 0x1c38u, 0x0u);
+    qcom_sdx70_diag_format_wan(&d, link_buf, sizeof(link_buf));
+    CHECK(strcmp(link_buf, "st=1 err=5 rx=0 tx=0 gsi=0x0/0x0 reg=0x1c38:0x0") == 0);
+
+    d.dirty = 0u;
+    qcom_sdx70_diag_set_smmu(&d, 1, 0u, 0u, 0u, 0u, 0u, -1, 0u, 0u, 0u);
+    CHECK(d.dirty == 1u);
+    qcom_sdx70_diag_format_smmu(&d, link_buf, sizeof(link_buf));
+    CHECK(strcmp(link_buf, "b=1 fsr=0x0 syn=0x0 far=0x0 f=0 uc=miss") == 0);
+    qcom_sdx70_diag_set_smmu(&d, 2, 0x40000002u, 0x11u, 0x12u, 0x3456789au, 3u, 7, 0x800004a2u, 0x10000u, 2u);
+    qcom_sdx70_diag_format_smmu(&d, link_buf, sizeof(link_buf));
+    CHECK(strcmp(link_buf, "b=2 fsr=0x40000002 syn=0x11 far=0x123456789a f=3 uc=7/0x800004a2/0x10000x2") == 0);
+
+    d.dirty = 0u;
+    qcom_sdx70_diag_set_ipa_hw(&d, 1u, 3u, 0u, 0u, 0u, 0u);
+    CHECK(d.dirty == 1u);
+    qcom_sdx70_diag_format_ipa_hw(&d, link_buf, sizeof(link_buf));
+    CHECK(strcmp(link_buf, "in=0x1 out=0x3 irq=na gsi=na") == 0);
+    qcom_sdx70_diag_set_ipa_hw(&d, 1u, 3u, 3u, 0x1u, 0x4u, 0x80u);
+    qcom_sdx70_diag_format_ipa_hw(&d, link_buf, sizeof(link_buf));
+    CHECK(strcmp(link_buf, "in=0x1 out=0x3 irq=0x1 gsi=0x4/0x80") == 0);
 
 #ifdef __cplusplus
     /* End-to-end QMI UIM 0x2f TLV 0x10 wire decode -> msCards (MsWaiting) -> QcomSdx70Diag snapshot:
