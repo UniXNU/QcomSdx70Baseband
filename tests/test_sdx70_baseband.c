@@ -135,7 +135,7 @@ static void test_ipa_v55(void)
     CHECK(QCOM_IPA_V55_REG_BASE == 0x03f40000ull);
     CHECK(QCOM_IPA_V55_SHARED_BASE == 0x03f50000ull);
     CHECK(QCOM_IPA_V55_GSI_BASE == 0x03e04000ull);
-    CHECK(QCOM_IPA_V55_IMEM_ADDR == 0x14688000u && QCOM_IPA_V55_IMEM_SIZE == 0x2000u);
+    CHECK(QCOM_IPA_V55_IMEM_ADDR == 0x146a8000u && QCOM_IPA_V55_IMEM_SIZE == 0x2000u);
     CHECK(QCOM_IPA_V55_SMEM_BASE == 0x81d00000u && QCOM_IPA_V55_SMEM_ITEM == 497u && QCOM_IPA_V55_SMEM_SIZE == 0xb000u);
     CHECK(QCOM_IPA_V55_SID_AP == 0x04a0u && QCOM_IPA_V55_SID_UC == 0x04a2u);
     CHECK(QCOM_IPA_V55_MODEM_ROUTE_COUNT == 11u);
@@ -692,7 +692,9 @@ static void test_smmu_4k_sid_0x4a0(void)
     ArmSmmu4KRange ranges[3];
     const uint64_t fuxi_pa = 0x8d4000000ull; /* 36-bit high DRAM on 12 GB SM8550 */
     CHECK(qcom_ipa_v55_ap_ranges(ranges, QCOM_IPA_V55_SID_AP, 36u, fuxi_pa, MwArena, 0x10000u, QCOM_IPA_V55_SMEM_SIZE) == 0);
-    CHECK(ranges[0].iova == QCOM_IPA_V55_IMEM_ADDR && ranges[0].physical == QCOM_IPA_V55_IMEM_ADDR && ranges[0].bytes == 0x2000u);
+    CHECK(ranges[0].iova == 0x146a8000u && ranges[0].physical == 0x146a8000u && ranges[0].bytes == 0x2000u);
+    CHECK(0x146a9080u >= ranges[0].iova && 0x146a9080u < ranges[0].iova + ranges[0].bytes);
+    CHECK(qcom_ipa_v55_ap_ranges(ranges, QCOM_IPA_V55_SID_AP, 36u, 0x146a9000ull, 0x1000u, 0x10000u, QCOM_IPA_V55_SMEM_SIZE) != 0);
     CHECK(ranges[1].iova == 0x20000000u && ranges[1].physical == fuxi_pa && ranges[1].bytes == MwArena);
     CHECK(ranges[2].iova == QCOM_IPA_V55_SMEM_BASE + 0x10000u && ranges[2].bytes == QCOM_IPA_V55_SMEM_SIZE);
 
