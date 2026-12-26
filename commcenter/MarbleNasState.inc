@@ -373,14 +373,15 @@ void bb_nas_relay_expire(uint32_t now, bool closing, unsigned match_sub = 2)
         if (!entry.modem_txn) continue;
         if (match_sub < 2 && entry.sub != match_sub) continue;
         const auto &client = bb_qmux.client[entry.slot];
-        if (!mnRelayCurrent(entry)) { entry = {}; continue; }
-        if (client.used && !closing && now - entry.sent_ms < kNasReadTimeout) continue;
-        if (client.used) {
-            const unsigned bytes = cbq_private_message(CBQ_QMI_RESPONSE, entry.host_txn, entry.message,
-                                                       kNasService, client.cid, kNasInformationUnavailable, nullptr, 0,
-                                                       bb_out, sizeof bb_out);
-            if (bytes) bb_push(client.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, bytes);
-        }
+        const bool same_host = entry.slot < bb_qmux.modem_slots && client.used &&
+                               client.service == kNasService && client.channel < CBQ_CHANNELS &&
+                               entry.generation == bb_qmux.generation[entry.slot];
+        if (!same_host) { entry = {}; continue; }
+        if (mnRelayCurrent(entry) && !closing && now - entry.sent_ms < kNasReadTimeout) continue;
+        const unsigned bytes = cbq_private_message(CBQ_QMI_RESPONSE, entry.host_txn, entry.message,
+                                                   kNasService, client.cid, kNasInformationUnavailable, nullptr, 0,
+                                                   bb_out, sizeof bb_out);
+        if (bytes) bb_push(client.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, bytes);
         entry = {};
     }
 }
@@ -798,17 +799,60 @@ bool bb_nas_state_reply(const cbq_result &r, uint32_t node, uint32_t peer, const
         }
         return true;
     }
+    if (sdu[0] == 2 && message == 0x33 &&
+        (transaction == uint16_t(0x7f01u + sub) || transaction == uint16_t(0x7f11u + sub))) {
+        const unsigned err = cbd_error(sdu, bytes);
+        printf("XIGUA NAS 0x33 reply: sub=%u txn=0x%x err=0x%x bytes=%u time_ms=%u\n",
+               sub, transaction, err, bytes, now);
+        if (err && transaction == uint16_t(0x7f01u + sub) && client.local_port) {
+            const uint16_t fb_txn = uint16_t(0x7f11u + sub);
+            const uint8_t fb[16] = {
+                0x00, uint8_t(fb_txn & 0xffu), uint8_t(fb_txn >> 8), 0x33, 0x00, 9, 0,
+                0x11, 2, 0, 0x1f, 0x00,
+                0x17, 1, 0, 0x00,
+            };
+            bb_queue_tx(client.local_port, client.node, client.port, fb, sizeof(fb));
+            printf("XIGUA NAS 0x33 fallback: sub=%u mode -> 0x1f (LTE transient) txn=0x%x\n",
+                   sub, fb_txn);
+        }
+        return true;
+    }
     if (sdu[0] == 2 && transaction >= kNasRelayBase) {
         for (auto &entry : bb_nas_state.relay) {
             if (!entry.modem_txn || entry.sub != sub || entry.modem_txn != transaction || entry.message != message)
                 continue;
             const auto &host = bb_qmux.client[entry.slot];
-            if (mnRelayCurrent(entry) && host.used && host.service == kNasService && host.channel < CBQ_CHANNELS &&
+            const bool same_host = entry.slot < bb_qmux.modem_slots && host.used &&
+                                   host.service == kNasService && host.channel < CBQ_CHANNELS &&
+                                   entry.generation == bb_qmux.generation[entry.slot];
+            if (mnRelayCurrent(entry) && same_host &&
                 now - entry.sent_ms < kNasReadTimeout &&
                 bytes <= sizeof bb_out - CBQ_HDR) {
                 if (message == 0x44 || message == kNasGetOperatorName)
                     printf("XIGUA NAS relay opname: sub=%u cid=%u msg=%x bytes=%u err=%u\n",
                            sub, host.cid, message, bytes, cbd_error(sdu, bytes));
+                if (message == 0x34) {
+                    static unsigned ssp_logs;
+                    static uint32_t ssp_fix_ms[2];
+                    uint32_t l11 = 0;
+                    const uint8_t *t11 = cbd_find(sdu, bytes, 0x11, &l11);
+                    const uint16_t mode_pref = (t11 && l11 >= 2) ? cbd_rd16(t11) : 0xffffu;
+                    if (ssp_logs++ < 4)
+                        printf("XIGUA NAS 0x34 SSP: sub=%u mode=0x%x time_ms=%u\n", sub, mode_pref, now);
+                    if (sub < 2 && mode_pref != 0xffffu && (mode_pref & 0x50u) != 0x50u && client.local_port &&
+                        (!ssp_fix_ms[sub] || now - ssp_fix_ms[sub] >= 5000u)) {
+                        ssp_fix_ms[sub] = now ? now : 1u;
+                        const uint16_t fix_txn = uint16_t(0x7f01u + sub);
+                        const uint8_t req[16] = {
+                            0x00, uint8_t(fix_txn & 0xffu), uint8_t(fix_txn >> 8), 0x33, 0x00, 9, 0,
+                            0x11, 2, 0, 0x5f, 0x00,
+                            0x17, 1, 0, 0x00,
+                        };
+                        bb_queue_tx(client.local_port, client.node, client.port, req, sizeof(req));
+                        printf("XIGUA NAS 0x33 fix: sub=%u mode 0x%x -> 0x5f (LTE+NR5G transient) txn=0x%x time_ms=%u\n",
+                               sub, mode_pref, fix_txn, now);
+                    }
+                }
                 cbq_frame_header(bb_out, bytes, kNasService, host.cid);
                 memcpy(bb_out + CBQ_HDR, sdu, bytes);
                 cbq_wr16(bb_out + CBQ_HDR + 1, entry.host_txn);
@@ -817,6 +861,11 @@ bool bb_nas_state_reply(const cbq_result &r, uint32_t node, uint32_t peer, const
                 bb_push(host.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, CBQ_HDR + bytes);
                 if (message == QmNasSystemInfo && !cbd_error(sdu, bytes))
                     bb_nas_update_ims_pref(sub, sdu, bytes, now);
+            } else if (same_host) {
+                const unsigned err_bytes = cbq_private_message(CBQ_QMI_RESPONSE, entry.host_txn, entry.message,
+                                                               kNasService, host.cid, kNasInformationUnavailable, nullptr, 0,
+                                                               bb_out, sizeof bb_out);
+                if (err_bytes) bb_push(host.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, err_bytes);
             }
             entry = {};
             break;
@@ -901,9 +950,23 @@ bool bb_nas_state_reply(const cbq_result &r, uint32_t node, uint32_t peer, const
                    sub, result, radio.error, now);
         } else {
             static unsigned info_logs[2];
+            static uint32_t nosvc_fix_ms[2];
             if (info_logs[sub]++ < 12)
                 printf("XIGUA NAS state: sub=%u bridge system info LTE=%u/%u NR=%u/%u time_ms=%u\n",
                        sub, radio.lte.service, radio.lte.true_service, radio.nr.service, radio.nr.true_service, now);
+            if (sub < 2 && radio.lte.service == 0 && radio.nr.service == 0 && client.local_port &&
+                (!nosvc_fix_ms[sub] || now - nosvc_fix_ms[sub] >= 20000u)) {
+                nosvc_fix_ms[sub] = now ? now : 1u;
+                const uint16_t fix_txn = uint16_t(0x7f01u + sub);
+                const uint8_t req[16] = {
+                    0x00, uint8_t(fix_txn & 0xffu), uint8_t(fix_txn >> 8), 0x33, 0x00, 9, 0,
+                    0x11, 2, 0, 0x5f, 0x00,
+                    0x17, 1, 0, 0x00,
+                };
+                bb_queue_tx(client.local_port, client.node, client.port, req, sizeof(req));
+                printf("XIGUA NAS 0x33 nosvc-refresh: sub=%u mode -> 0x5f txn=0x%x time_ms=%u\n",
+                       sub, fix_txn, now);
+            }
             mnSystem(sub, o, sdu, bytes, false);
             bb_nas_note_plmn(sub, sdu, bytes, now);
             bb_nas_note_system(sub, radio, now);
