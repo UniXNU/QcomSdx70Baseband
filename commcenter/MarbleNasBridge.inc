@@ -294,7 +294,16 @@ static bool marbleNasHost(const cbq_result &r,const uint8_t *sdu) {
         const bool missing=!bb_nas_control_ready(bb_now_ms()) || !bb_nas_owner_available(sub,r) ||
                            !bb_nas_state.owners[sub].registered;
         if (missing || host.sub!=sub) {
-            for (auto &e:bb_nas_state.relay) if (e.modem_txn && e.slot==slot) e={};
+            for (auto &e:bb_nas_state.relay) {
+                if (e.modem_txn && e.slot==slot) {
+                    const unsigned err_bytes = cbq_private_message(
+                        CBQ_QMI_RESPONSE, e.host_txn, e.message,
+                        kNasService, c.cid, kNasInformationUnavailable, nullptr, 0,
+                        bb_out, sizeof bb_out);
+                    if (err_bytes) bb_push(c.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, err_bytes);
+                    e = {};
+                }
+            }
             host={};host.sub=uint8_t(sub);
         }
         auto &interest=mnInterest[slot];
