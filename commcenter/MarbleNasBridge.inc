@@ -139,6 +139,20 @@ static void mnCancelBind(unsigned slot) {
     bb_nas_state.waiting[slot]={};
     --bb_nas_state.waitingCount;
 }
+// A new bind selects another NAS owner. Requests this client sent before it
+// still need their answer, or CommCenter's ATCS timer resets the baseband.
+static void mnFinishRelays(unsigned slot) {
+    const auto &c=bb_qmux.client[slot];
+    for (auto &e:bb_nas_state.relay) {
+        if (!e.modem_txn || e.slot!=slot) continue;
+        const auto old=e;
+        e={};
+        if (!mnRelayCurrent(old)) continue;
+        const auto n=cbq_private_message(CBQ_QMI_RESPONSE,old.host_txn,old.message,kNasService,c.cid,
+                                         kNasInformationUnavailable,nullptr,0,bb_out,sizeof bb_out);
+        if (n) bb_push(c.channel?CBH_QMUX2:CBH_QMUX1,bb_out,n);
+    }
+}
 static uint64_t mnCookie(unsigned sub) {
     return __atomic_load_n(native_xigua_socket_cookie+sub,__ATOMIC_ACQUIRE);
 }
@@ -294,7 +308,7 @@ static bool marbleNasHost(const cbq_result &r,const uint8_t *sdu) {
         const bool missing=!bb_nas_control_ready(bb_now_ms()) || !bb_nas_owner_available(sub,r) ||
                            !bb_nas_state.owners[sub].registered;
         if (missing || host.sub!=sub) {
-            for (auto &e:bb_nas_state.relay) if (e.modem_txn && e.slot==slot) e={};
+            mnFinishRelays(slot);
             host={};host.sub=uint8_t(sub);
         }
         auto &interest=mnInterest[slot];
