@@ -24,6 +24,7 @@ enum {
     MwRxStride = 65536,
     MwRxBytes = 65535,
     MwGuard = 0xa5,
+    MwRxFlags = (2 << 16) | (1 << 9),   /* gsi_trans.c gsi_tre_flags: a transfer, the last of its packet (IEOT) */
     MwArena = MwRxBase + MwRxCount * MwRxStride,
     MwIova = 0x20000000,
     MwMtu = 1500

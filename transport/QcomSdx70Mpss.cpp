@@ -115,6 +115,7 @@ volatile int32_t native_xigua_voice2[40] = { 1 };
 volatile uint32_t native_xigua_voice_events[12];
 volatile uint32_t native_xigua_voice_events2[12];
 volatile uint32_t native_xigua_wan[32] = { 1 };
+volatile uint32_t native_xigua_wan_irq[4];   /* data interrupts, interrupts without an event, attach result */
 volatile int32_t native_xigua_wds[32] = { 1 };
 volatile int32_t native_xigua_dcm[20] = { 1 };
 volatile int32_t native_xigua_sim_slots[48] = { 1 };
@@ -1798,7 +1799,7 @@ static int ipaCommandTest(uint32_t *out_flavor, uint32_t *out_shared)
 
     for (const auto &ring : ipaRings) {
         wr(ipaGsi, ring.ch_context + 0x48u, qcom_gsi_qos(&ring));
-        wr(ipaGsi, ring.ev_context + 0x20u, 1u << 16);
+        wr(ipaGsi, ring.ev_context + 0x20u, (1u << 16) | QcomGsiEvModt);
         for (unsigned o = 0x24u; o <= 0x34u; o += 4u) wr(ipaGsi, ring.ev_context + o, 0u);
         wr(ipaGsi, ring.ev_db + 4u, 0u);
         wr(ipaGsi, ring.ev_db, qcom_gsi_event_prime(&ring));
@@ -3393,7 +3394,9 @@ static void mpssWorkerMain(void *, wait_result_t)
                (native_ipa_config[10] && native_ipa_config[10] != native_ipa_publish[10]))));
         const bool wanOpen =
             native_xigua_wan[1] == 5u && !native_xigua_wan[2] && baseband.published;
-        const bool wanTxInflight = baseband.tx.produced != baseband.tx.reclaimed;
+        /* The data engine's interrupt wakes the worker for received packets and completed ones. */
+        const bool wanPolled = !mwInterrupts();
+        const bool wanTxInflight = wanPolled && baseband.tx.produced != baseband.tx.reclaimed;
         const bool simFastScan = ms.recovery.fastUntil != 0u || ms.recovery.inflight != 0u;
 
         const QcomSdx70WorkerState ws = {
@@ -3402,9 +3405,9 @@ static void mpssWorkerMain(void *, wait_result_t)
             hasRunnableTx ? uint8_t(1u) : uint8_t(0u),
             ipaBootPending ? uint8_t(1u) : uint8_t(0u),
             simFastScan ? uint8_t(1u) : uint8_t(0u),
-            wanOpen ? uint8_t(1u) : uint8_t(0u),
+            wanPolled && wanOpen ? uint8_t(1u) : uint8_t(0u),
             wanTxInflight ? uint8_t(1u) : uint8_t(0u),
-            qcom_sdx70_wan_burst_active(nowMs, wanLastActivityMs),
+            wanPolled ? qcom_sdx70_wan_burst_active(nowMs, wanLastActivityMs) : uint8_t(0u),
             mpssFatal ? uint8_t(1u) : uint8_t(0u),
         };
         (void)waitForWake(qcom_sdx70_worker_timeout_ms(&ws));

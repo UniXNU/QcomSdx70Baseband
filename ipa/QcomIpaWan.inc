@@ -133,7 +133,7 @@ static void mwPostRx() {
         auto *tre = reinterpret_cast<uint32_t *>(mwBuffer(mwRing(r.transfer[2] - MwIova, p.produced)));
         slot[MwRxBytes] = MwGuard;
         cleanToPoc(slot, MwRxStride);
-        tre[0] = MwIova + off; tre[1] = 0; tre[2] = MwRxBytes; tre[3] = 0x20700;
+        tre[0] = MwIova + off; tre[1] = 0; tre[2] = MwRxBytes; tre[3] = MwRxFlags;
         cleanToPoc(tre, 16);
         ++p.produced;
     }
@@ -216,6 +216,49 @@ static int mwDrain(bool tx) {
     return 0;
 }
 
+/*
+ * The GSI interrupt, as drivers/net/ipa/gsi.c: an event ring's interrupt (IEOB) is masked and cleared when it comes, the worker reads the
+ * rings until they are empty, and then turns it on again. The descriptors follow gsi_trans.c: a received packet interrupts at once, a
+ * sent one (BEI) within the moderation time.
+ */
+static constexpr uint32_t kMwRings = (1u << 2) | (1u << 3);
+static volatile uint32_t mwIrqOn, mwIrqArmed, mwIrqEmpty;
+
+static void mwIsr(void *) {
+    const uint32_t events = rd(ipaGsi, QcomGsiIeobIrq) & kMwRings;
+    wr(ipaGsi, QcomGsiTypeIrqMsk, 0);
+    wr(ipaGsi, QcomGsiIeobIrqMsk, 0);
+    wr(ipaGsi, QcomGsiIeobClear, events);
+    native_xigua_wan_irq[events ? 0 : 1] = native_xigua_wan_irq[events ? 0 : 1] + 1;
+    mwIrqEmpty = events ? 0 : mwIrqEmpty + 1;
+    if (mwIrqEmpty > 100u) {   /* a line that stays up without an event: back to polling */
+        if (armcpu_spi_mask) (void)armcpu_spi_mask(QCOM_IPA_V55_GSI_INTID, true);
+        __atomic_store_n(&mwIrqOn, 0u, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&mwIrqArmed, 0u, __ATOMIC_RELEASE);
+    wake(kEvRx);
+}
+
+static bool mwInterrupts() { return __atomic_load_n(&mwIrqOn, __ATOMIC_ACQUIRE) != 0u; }
+
+static void mwIrqAttach() {
+    if (mwIrqOn || !armcpu_spi_attach || !armcpu_spi_mask || !sdx70BoolFlag("sdx70-wan-irq", true)) return;
+    wr(ipaGsi, QcomGsiTypeIrqMsk, 0);
+    wr(ipaGsi, QcomGsiIeobIrqMsk, 0);
+    const int rc = armcpu_spi_attach(QCOM_IPA_V55_GSI_INTID, false, mwIsr, nullptr, nullptr, nullptr);
+    native_xigua_wan_irq[2] = uint32_t(rc);
+    IOLog("[sdx70] IPA GSI interrupt %u attach rc=%d\n", QCOM_IPA_V55_GSI_INTID, rc);
+    if (!rc) __atomic_store_n(&mwIrqOn, 1u, __ATOMIC_RELEASE);
+}
+
+/* Both rings are read: the next event interrupts. One that came meanwhile is latched and interrupts at once. */
+static void mwIrqArm() {
+    if (!mwInterrupts() || __atomic_load_n(&mwIrqArmed, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&mwIrqArmed, 1u, __ATOMIC_RELEASE);
+    wr(ipaGsi, QcomGsiIeobIrqMsk, kMwRings);
+    wr(ipaGsi, QcomGsiTypeIrqMsk, QcomGsiTypeIeob);
+}
+
 static void mwPoll() {
     auto *v = native_xigua_wan;
     if (!v[0] || v[2]) return;
@@ -225,6 +268,7 @@ static void mwPoll() {
             !msSecondaryOnly(ms.sockets, ms.cards, native_xigua_uim, native_xigua_nas2[0]))
             return;
         baseband.error = mwOpen();
+        if (!baseband.error) mwIrqAttach();
     }
     const unsigned now = mft_ms();
     if (!baseband.error) baseband.error = baseband_admit(1);
@@ -233,7 +277,10 @@ static void mwPoll() {
     if (!baseband.error && baseband.tx.produced != baseband.tx.reclaimed &&
         (int32_t)(now - baseband.deadline) >= 0)
         baseband.error = ETIMEDOUT;
-    if (!baseband.error) mwPostRx();
+    if (!baseband.error) {
+        mwPostRx();
+        mwIrqArm();
+    }
     if (now - baseband.lastCheck >= 1000 || baseband.error) {
         baseband.lastCheck = now;
         v[9] = rd(ipaGsi, ipaRings[3].ch_context + 0x10);

@@ -42,6 +42,7 @@ extern "C" {
 /* GIC SPIs (SM8550) */
 #define QCOM_IPA_V55_SPI_IPA         654u
 #define QCOM_IPA_V55_SPI_GSI         432u
+#define QCOM_IPA_V55_GSI_INTID       (32u + QCOM_IPA_V55_SPI_GSI)
 
 /* IPA v5.5 routing / endpoint parameters */
 #define QCOM_IPA_V55_MODEM_ROUTE_COUNT  11u
@@ -243,6 +244,11 @@ enum {
     QcomGsiEvIrq      = 0x2509c,
     QcomGsiEvIrqMsk   = 0x250a0,
     QcomGsiEvClear    = 0x250a4,
+    QcomGsiIeobIrq    = 0x250a8,
+    QcomGsiIeobIrqMsk = 0x250ac,
+    QcomGsiIeobClear  = 0x250b0,
+    QcomGsiTypeIeob   = 1u << 3,         /* gsi_reg.h enum gsi_irq_type_id GSI_IEOB */
+    QcomGsiEvModt     = 32,              /* gsi.c GSI_EVT_RING_INT_MODT: 1 ms of the 32 kHz clock */
     QcomGsiGlobIrq    = 0x25200,
     QcomGsiErrorLog   = 0x25240
 };
