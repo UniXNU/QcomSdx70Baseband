@@ -1641,6 +1641,21 @@ extern "C" void coachz_baseband_new_server(uint32_t service, uint32_t version_in
   IOLockUnlock(bb_lock);
 }
 
+/* The QMI services the modem announced, as service:instance in hex. */
+extern "C" int coachz_baseband_services_text(char *out, size_t capacity)
+{
+  int at = 0;
+  if (!bb_lock) return 0;
+  IOLockLock(bb_lock);
+  for (unsigned i = 0; i < CBQ_MAX_SERVERS; i++) {
+    const auto &server = bb_qmux.server[i];
+    if (server.present && at < (int)capacity)
+      at += snprintf(out + at, capacity - (size_t)at, "%s%x:%x", at ? " " : "", server.service, server.instance);
+  }
+  IOLockUnlock(bb_lock);
+  return at;
+}
+
 extern "C" void coachz_baseband_del_server(uint32_t service, uint32_t node, uint32_t port)
 {
   if (!bb_lock) return;
